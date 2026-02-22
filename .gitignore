@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtualenv
+.venv/
+venv/
+env/
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+
+# IDEs
+.idea/
+.vscode/
+
+# System
+.DS_Store
+
+# Logs and databases
+.log
+logs/
+*.sqlite3
+*.db
+
+# Secrets and environment
+.env
+env_file
+config/secrets/
+config/*.session
+config/*.session.*
+*.session
+*.key
+*.pem
+id_rsa
+id_rsa.pub
+.netrc
+
+# Telethon / Pyrogram sessions and cookies
+*.session
+*.session-journal
+cookies.txt
+*.cookies
+
+# Koocheh cache / big binary blobs
+/data/
+/home/salman/javidnaman_bot/data/
+/home/salman/downyouter_bot/config/secrets/
+
+# Editor temp files
+*~
+*.swp
