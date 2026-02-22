@@ -6,6 +6,9 @@ from pydantic import Field
 JAVID_BASE = Path("/home/salman/javidnaman_bot")
 JAVID_SECRETS = JAVID_BASE / "config" / "secrets"
 
+# Base directory for this project (used by external koocheh_service imports)
+BASE_DIR = Path(__file__).resolve().parent.parent
+
 class Settings(BaseSettings):
     bot_token: str = Field(default_factory=lambda: (Path(__file__).parent.parent / "config" / "secrets" / "bot_token.secret").read_text(encoding="utf-8").strip() if (Path(__file__).parent.parent / "config" / "secrets" / "bot_token.secret").exists() else "")
     youtube_cookies_file: str = Field(default=str(JAVID_SECRETS / "yt_cookies.txt"))

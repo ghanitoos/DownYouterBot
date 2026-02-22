@@ -189,11 +189,13 @@ async def _background_download(user_id: int, url: str, quality: str, query: Call
                             )
                         except Exception:
                             try:
-                                await bot.forward_message(
-                                    chat_id=query.from_user.id,
-                                    from_chat_id=settings.down_channel,
-                                    message_id=sent_msg.message_id,
-                                )
+                                    # Copy message instead of forwarding so source channel is not shown
+                                    await bot.copy_message(
+                                        chat_id=query.from_user.id,
+                                        from_chat_id=settings.down_channel,
+                                        message_id=sent_msg.message_id,
+                                        caption=caption if caption else None,
+                                    )
                             except Exception:
                                 pass
                         try:
@@ -249,16 +251,20 @@ async def _background_download(user_id: int, url: str, quality: str, query: Call
                         return
 
                     try:
-                        fwd = await bot.forward_message(
+                        # Copy the channel message to the user so the source channel isn't revealed
+                        copied = await bot.copy_message(
                             chat_id=query.from_user.id,
                             from_chat_id=settings.down_channel,
                             message_id=channel_msg_id,
+                            caption=caption if caption else None,
                         )
+
                         saved = None
-                        if getattr(fwd, "video", None):
-                            saved = fwd.video.file_id
-                        elif getattr(fwd, "document", None):
-                            saved = fwd.document.file_id
+                        if getattr(copied, "video", None):
+                            saved = copied.video.file_id
+                        elif getattr(copied, "document", None):
+                            saved = copied.document.file_id
+
                         if saved:
                             try:
                                 await store_telegram_file_id_with_quality(
@@ -266,14 +272,17 @@ async def _background_download(user_id: int, url: str, quality: str, query: Call
                                 )
                             except Exception:
                                 pass
+
                         try:
-                            await query.message.reply("با userbot ارسال شد و برای شما فوروارد شد.")
+                            await query.message.reply("با userbot ارسال شد و برای شما کپی شد.")
                         except Exception:
                             pass
+
                         try:
                             log_download(query.from_user.id)
                         except Exception:
                             pass
+
                         return
                     except Exception:
                         try:
@@ -344,25 +353,43 @@ async def _background_download(user_id: int, url: str, quality: str, query: Call
 
             try:
                 bot = query.message.bot
-                fwd = await bot.forward_message(chat_id=query.from_user.id, from_chat_id=settings.down_channel, message_id=channel_msg_id)
-                saved = None
-                if getattr(fwd, "video", None):
-                    saved = fwd.video.file_id
-                elif getattr(fwd, "document", None):
-                    saved = fwd.document.file_id
-                if saved:
+                # Copy the uploaded channel message to the user so it doesn't show as forwarded
+                try:
+                    copied = await bot.copy_message(
+                        chat_id=query.from_user.id,
+                        from_chat_id=settings.down_channel,
+                        message_id=channel_msg_id,
+                        caption=caption if caption else None,
+                    )
+
+                    saved = None
+                    if getattr(copied, "video", None):
+                        saved = copied.video.file_id
+                    elif getattr(copied, "document", None):
+                        saved = copied.document.file_id
+
+                    if saved:
+                        try:
+                            await store_telegram_file_id_with_quality(
+                                video_id, quality, saved, caption=caption if caption else None
+                            )
+                        except Exception:
+                            pass
+
                     try:
-                        await store_telegram_file_id_with_quality(video_id, quality, saved, caption=caption if caption else None)
+                        await query.message.reply("با موفقیت آپلود شد و برای شما کپی شد.")
                     except Exception:
                         pass
-                try:
-                    await query.message.reply("با موفقیت آپلود شد و برای شما فوروارد شد.")
+
+                    try:
+                        log_download(query.from_user.id)
+                    except Exception:
+                        pass
                 except Exception:
-                    pass
-                try:
-                    log_download(query.from_user.id)
-                except Exception:
-                    pass
+                    try:
+                        await query.message.reply("فایل آپلود شد اما نتوانستم آن را برای شما ارسال کنم.")
+                    except Exception:
+                        pass
             except Exception:
                 try:
                     await query.message.reply("فایل آپلود شد اما نتوانستم آن را برای شما فوروارد کنم.")
