@@ -9,6 +9,9 @@ import yt_dlp
 from pathlib import Path
 import os
 from loguru import logger
+import uuid
+import json
+from typing import Optional
 
 from src.services.wrapper import (
     ensure_video_file,
@@ -25,6 +28,48 @@ from src.services.limits import log_download
 
 router = Router()
 YOUTUBE_RE = re.compile(r"(https?://(?:www\.)?youtu(?:\.be|be\.com)/\S+)")
+
+# keep a short-lived mapping of token -> url so callback_data stays small
+_CALLBACK_MAP_PATH = Path("/home/salman/downyouter_bot/data/pending_callbacks.json")
+_CALLBACK_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _store_callback_url(url: str) -> str:
+    token = uuid.uuid4().hex[:8]
+    try:
+        if _CALLBACK_MAP_PATH.exists():
+            with _CALLBACK_MAP_PATH.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = {}
+    except Exception:
+        data = {}
+    data[token] = url
+    try:
+        with _CALLBACK_MAP_PATH.open("w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+    return token
+
+
+def _get_callback_url(token: str, pop: bool = True) -> Optional[str]:
+    try:
+        if not _CALLBACK_MAP_PATH.exists():
+            return None
+        with _CALLBACK_MAP_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    url = data.get(token)
+    if pop and url:
+        try:
+            data.pop(token, None)
+            with _CALLBACK_MAP_PATH.open("w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+    return url
 
 
 def _parse_youtube_id(url: str) -> str | None:
@@ -112,15 +157,16 @@ async def catch_link(message: Message):
     except Exception:
         pass
 
+    token = _store_callback_url(url)
     buttons = [
-        InlineKeyboardButton(text="144", callback_data=f"dl|{url}|144"),
-        InlineKeyboardButton(text="240", callback_data=f"dl|{url}|240"),
-        InlineKeyboardButton(text="360", callback_data=f"dl|{url}|360"),
+        InlineKeyboardButton(text="144", callback_data=f"dlk|{token}|144"),
+        InlineKeyboardButton(text="240", callback_data=f"dlk|{token}|240"),
+        InlineKeyboardButton(text="360", callback_data=f"dlk|{token}|360"),
     ]
     buttons2 = [
-        InlineKeyboardButton(text="480", callback_data=f"dl|{url}|480"),
-        InlineKeyboardButton(text="720", callback_data=f"dl|{url}|720"),
-        InlineKeyboardButton(text="1080", callback_data=f"dl|{url}|1080"),
+        InlineKeyboardButton(text="480", callback_data=f"dlk|{token}|480"),
+        InlineKeyboardButton(text="720", callback_data=f"dlk|{token}|720"),
+        InlineKeyboardButton(text="1080", callback_data=f"dlk|{token}|1080"),
     ]
     kb = InlineKeyboardMarkup(inline_keyboard=[buttons, buttons2])
     try:
@@ -132,10 +178,18 @@ async def catch_link(message: Message):
             pass
 
 
-@router.callback_query(lambda c: c.data and c.data.startswith("dl|"))
+@router.callback_query(lambda c: c.data and c.data.startswith("dlk|"))
 async def on_dl_choice(query: CallbackQuery):
     try:
-        _, url, quality = query.data.split("|", 2)
+        _, token, quality = query.data.split("|", 2)
+        url = _get_callback_url(token)
+        if not url:
+            await query.message.reply("لینک منقضی شده یا معتبر نیست. لطفاً دوباره ارسال کنید.")
+            try:
+                await query.answer("درخواست منقضی شد", show_alert=True)
+            except Exception:
+                pass
+            return
         vid = _parse_youtube_id(url)
         cached_name = f"{vid}_{quality}.mp4" if vid else "(unknown id)"
         msg = (
