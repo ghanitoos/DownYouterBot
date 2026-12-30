@@ -11,8 +11,28 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# Daily download limit resets at midnight in this timezone.
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def berlin_day_bounds(now: datetime | None = None) -> tuple[str, str]:
+    """UTC ISO bounds [start, end) of the current Europe/Berlin day.
+
+    downloads.created_at is stored as UTC ISO text, so lexicographic
+    comparison against these bounds selects exactly that Berlin day.
+    """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(BERLIN)
+    start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    return (start_local.astimezone(timezone.utc).isoformat(),
+            end_local.astimezone(timezone.utc).isoformat())
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -63,6 +83,10 @@ CREATE TABLE IF NOT EXISTS downloads (
 CREATE INDEX IF NOT EXISTS idx_downloads_user_date
     ON downloads(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_downloads_media ON downloads(media_id);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -238,6 +262,139 @@ class Database:
                 (download_id, user_id),
             ).fetchone()
         return dict(row) if row else None
+
+    def get_download_any(self, download_id: int) -> dict | None:
+        """Any user's download row (admin panel only)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM downloads WHERE id=?", (download_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    # -- daily limit --------------------------------------------------------
+    def count_downloads_between(self, user_id: int, start_iso: str,
+                                end_iso: str) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) FROM downloads WHERE user_id=? "
+                "AND created_at>=? AND created_at<?",
+                (user_id, start_iso, end_iso),
+            ).fetchone()[0])
+
+    def count_downloads_today(self, user_id: int,
+                              now: datetime | None = None) -> int:
+        """Deliveries today (Europe/Berlin), cache hits included."""
+        start, end = berlin_day_bounds(now)
+        return self.count_downloads_between(user_id, start, end)
+
+    # -- runtime settings (admin-adjustable) --------------------------------
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key=?", (key,)
+            ).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+            self._conn.commit()
+
+    def daily_limit(self, default: int = 20) -> int:
+        raw = self.get_setting("daily_limit")
+        try:
+            value = int(raw) if raw is not None else default
+        except ValueError:
+            return default
+        return max(0, value)
+
+    # -- admin panel ----------------------------------------------------------
+    _USER_SORTS = {
+        "total": "total_downloads DESC, u.last_seen_at DESC",
+        "today": "today_downloads DESC, total_downloads DESC",
+        "newest": "u.created_at DESC",
+        "active": "u.last_seen_at DESC",
+    }
+
+    def list_users(self, sort: str = "total", limit: int = 10,
+                   offset: int = 0,
+                   now: datetime | None = None) -> tuple[list[dict], int]:
+        """Users with total/today download counts, sorted for the panel."""
+        start, end = berlin_day_bounds(now)
+        order = self._USER_SORTS.get(sort, self._USER_SORTS["total"])
+        with self._lock:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM users").fetchone()[0])
+            rows = self._conn.execute(
+                f"""
+                SELECT u.*,
+                    (SELECT COUNT(*) FROM downloads d
+                     WHERE d.user_id = u.user_id) AS total_downloads,
+                    (SELECT COUNT(*) FROM downloads d
+                     WHERE d.user_id = u.user_id
+                       AND d.created_at >= ? AND d.created_at < ?)
+                        AS today_downloads,
+                    (SELECT MAX(d.created_at) FROM downloads d
+                     WHERE d.user_id = u.user_id) AS last_download_at
+                FROM users u
+                ORDER BY {order}
+                LIMIT ? OFFSET ?
+                """,
+                (start, end, limit, offset),
+            ).fetchall()
+        return [dict(r) for r in rows], total
+
+    def get_user_stats(self, user_id: int,
+                       now: datetime | None = None) -> dict | None:
+        start, end = berlin_day_bounds(now)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT u.*,
+                    (SELECT COUNT(*) FROM downloads d
+                     WHERE d.user_id = u.user_id) AS total_downloads,
+                    (SELECT COUNT(*) FROM downloads d
+                     WHERE d.user_id = u.user_id
+                       AND d.created_at >= ? AND d.created_at < ?)
+                        AS today_downloads
+                FROM users u WHERE u.user_id = ?
+                """,
+                (start, end, user_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def stats(self, now: datetime | None = None) -> dict:
+        start, end = berlin_day_bounds(now)
+        with self._lock:
+            users = int(self._conn.execute(
+                "SELECT COUNT(*) FROM users").fetchone()[0])
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) FROM downloads").fetchone()[0])
+            today = int(self._conn.execute(
+                "SELECT COUNT(*) FROM downloads "
+                "WHERE created_at>=? AND created_at<?",
+                (start, end)).fetchone()[0])
+            cached = int(self._conn.execute(
+                "SELECT COUNT(*) FROM cache").fetchone()[0])
+            top_quality = self._conn.execute(
+                "SELECT quality, COUNT(*) AS n FROM downloads "
+                "GROUP BY quality ORDER BY n DESC LIMIT 1").fetchone()
+            top_kind = self._conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM downloads "
+                "GROUP BY kind ORDER BY n DESC LIMIT 1").fetchone()
+        return {
+            "users": users,
+            "downloads_total": total,
+            "downloads_today": today,
+            "cache_entries": cached,
+            "top_quality": (top_quality["quality"], top_quality["n"])
+                           if top_quality else None,
+            "top_kind": (top_kind["kind"], top_kind["n"]) if top_kind else None,
+        }
 
     # -- one-time / repeatable legacy migration ---------------------------
     def migrate_legacy(self, cache_dir: Path | None = None) -> dict:

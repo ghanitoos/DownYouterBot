@@ -45,10 +45,19 @@ class Settings:
     data_dir: Path = field(
         default_factory=lambda: Path(_env("DATA_DIR", str(BASE_DIR / "data")) or BASE_DIR / "data")
     )
+    # Admins: ADMIN_IDS env (comma-separated) and/or data/admins.json
+    # (a JSON list of numeric Telegram ids). Empty = no admins yet.
     admin_ids: set[int] = field(
         default_factory=lambda: {
             int(part) for part in (_env("ADMIN_IDS", "") or "").split(",") if part.strip().isdigit()
         }
+    )
+    # Max successful deliveries per user per day (Europe/Berlin);
+    # admins are exempt. Admins can override it in the /admin panel
+    # (stored in the settings table of data/bot.db).
+    daily_limit: int = field(
+        default_factory=lambda: int(_env("DAILY_LIMIT", "20") or "20")
+        if (_env("DAILY_LIMIT", "20") or "20").isdigit() else 20
     )
     max_filesize: int = 49_000_000  # stay under Telegram bot upload limit (~50MB)
 
@@ -68,9 +77,27 @@ class Settings:
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
 
+def _load_admins_file(settings: Settings) -> None:
+    """Merge data/admins.json (JSON list of numeric ids) into admin_ids."""
+    import json
+
+    path = settings.data_dir / "admins.json"
+    try:
+        if path.exists():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                settings.admin_ids |= {
+                    int(item) for item in loaded
+                    if isinstance(item, int) or str(item).isdigit()
+                }
+    except Exception:
+        pass  # a broken admins.json must not stop the bot
+
+
 def load_settings() -> Settings:
     settings = Settings()
     settings.ensure_dirs()
+    _load_admins_file(settings)
     if settings.userbot_configured:
         # Userbot upload to the channel allows files up to ~2GB.
         settings.max_filesize = 1_900_000_000

@@ -50,7 +50,7 @@ from downloader import (
 )
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
-from progress import format_bytes, format_duration, render_status
+from progress import format_bytes, format_duration, local_number, render_status
 from userbot import upload_to_channel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -302,6 +302,255 @@ async def on_download_item(query: CallbackQuery) -> None:
         await query.message.reply(t(lang, "resend_failed"))
 
 
+# -- admins + daily limit --------------------------------------------------
+# Admins come from ADMIN_IDS env and/or data/admins.json (JSON list of
+# numeric Telegram ids). The file is re-read on every check, so adding an
+# admin needs no restart. No admin id is hardcoded.
+
+def _admin_ids() -> set[int]:
+    ids = set(settings.admin_ids)
+    try:
+        path = settings.data_dir / "admins.json"
+        if path.exists():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                ids |= {int(item) for item in loaded
+                        if isinstance(item, int) or str(item).isdigit()}
+    except Exception:
+        logger.exception("could not read admins.json")
+    return ids
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in _admin_ids()
+
+
+def _daily_limit() -> int:
+    return db.daily_limit(settings.daily_limit)
+
+
+def _limit_reached(user_id: int) -> bool:
+    """20 deliveries per Europe/Berlin day; admins are exempt."""
+    if _is_admin(user_id):
+        return False
+    return db.count_downloads_today(user_id) >= _daily_limit()
+
+
+def _limit_message(lang: str) -> str:
+    return t(lang, "daily_limit_reached",
+             limit=local_number(lang, _daily_limit()))
+
+
+# -- admin panel -------------------------------------------------------------
+# Panel texts are Persian (the admin's language); user-facing limit/access
+# messages stay localized via i18n.
+
+_ADMIN_SORTS = {
+    "total": "🏆 بیشترین دانلود",
+    "today": "🔥 بیشترین مصرف امروز",
+    "newest": "🆕 جدیدترین کاربر",
+    "active": "🕐 آخرین فعالیت",
+}
+ADMIN_PAGE_SIZE = 10
+
+
+def _admin_home_view() -> tuple[str, InlineKeyboardMarkup]:
+    stats = db.stats()
+    top_quality = stats["top_quality"]
+    top_kind = stats["top_kind"]
+    lines = [
+        "🛠 پنل مدیریت LoadingDown",
+        "",
+        f"👥 کاربران: {stats['users']}",
+        f"📥 دانلود امروز: {stats['downloads_today']}",
+        f"📦 دانلود کل: {stats['downloads_total']}",
+        f"🗄 ورودی‌های کش: {stats['cache_entries']}",
+    ]
+    if top_quality:
+        lines.append(f"🎞 محبوب‌ترین کیفیت: {top_quality[0]} ({top_quality[1]} بار)")
+    if top_kind:
+        kind_label = "صدا 🎵" if top_kind[0] == "audio" else "ویدیو 🎬"
+        lines.append(f"⭐ محبوب‌ترین نوع: {kind_label} ({top_kind[1]} بار)")
+    lines.append(f"🌙 سقف روزانه هر کاربر: {_daily_limit()} دانلود")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
+        [InlineKeyboardButton(text="📊 آمار و سقف روزانه", callback_data="adm_stats")],
+    ])
+    return "\n".join(lines), keyboard
+
+
+def _admin_stats_view() -> tuple[str, InlineKeyboardMarkup]:
+    stats = db.stats()
+    lines = [
+        "📊 آمار کلی",
+        "",
+        f"👥 کاربران: {stats['users']}",
+        f"📥 دانلود امروز: {stats['downloads_today']}",
+        f"📦 دانلود کل: {stats['downloads_total']}",
+        f"🗄 ورودی‌های کش: {stats['cache_entries']}",
+        "",
+        f"🌙 سقف روزانه فعلی: {_daily_limit()} دانلود برای هر کاربر",
+        "(ادمین‌ها از سقف معاف‌اند؛ روز بر اساس ساعت برلین محاسبه می‌شود)",
+        "",
+        "تغییر سقف:",
+    ]
+    limit = _daily_limit()
+    options = sorted({5, 10, 20, 30, 50, 100, limit})
+    row = [InlineKeyboardButton(
+        text=f"{'✅ ' if value == limit else ''}{value}",
+        callback_data=f"adm_limit|{value}") for value in options]
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        row[i:i + 4] for i in range(0, len(row), 4)
+    ] + [[InlineKeyboardButton(text="⬅️ بازگشت", callback_data="adm_home")]])
+    return "\n".join(lines), keyboard
+
+
+def _user_label(row: dict) -> str:
+    name = row.get("first_name") or ""
+    username = f"@{row['username']}" if row.get("username") else ""
+    label = " ".join(part for part in (name, username) if part).strip()
+    return label or f"کاربر {row['user_id']}"
+
+
+def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    if sort not in _ADMIN_SORTS:
+        sort = "total"
+    rows, total = db.list_users(sort, ADMIN_PAGE_SIZE, page * ADMIN_PAGE_SIZE)
+    lines = [f"👥 کاربران ({total}) — سورت: {_ADMIN_SORTS[sort]}", ""]
+    buttons = []
+    for row in rows:
+        lines.append(
+            f"• {_user_label(row)}\n"
+            f"   📥 کل: {row['total_downloads']} • امروز: {row['today_downloads']}"
+            f" • آخرین فعالیت: {str(row['last_seen_at'])[:10]}")
+        buttons.append([InlineKeyboardButton(
+            text=f"{_user_label(row)} • {row['total_downloads']} دانلود",
+            callback_data=f"adm_user|{row['user_id']}|0")])
+    sort_row = [InlineKeyboardButton(
+        text=f"{'✅ ' if key == sort else ''}{label}",
+        callback_data=f"adm_users|{key}|0")
+        for key, label in _ADMIN_SORTS.items()]
+    buttons.append(sort_row[:2])
+    buttons.append(sort_row[2:])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text="⬅️ قبلی", callback_data=f"adm_users|{sort}|{page - 1}"))
+    if (page + 1) * ADMIN_PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(
+            text="بعدی ➡️", callback_data=f"adm_users|{sort}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="⬅️ بازگشت", callback_data="adm_home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _admin_user_downloads_view(user_id: int, page: int):
+    stats = db.get_user_stats(user_id)
+    rows, total = db.list_downloads(user_id, ADMIN_PAGE_SIZE,
+                                    page * ADMIN_PAGE_SIZE)
+    header = _user_label(stats) if stats else f"کاربر {user_id}"
+    lines = [f"👤 {header} (آیدی: {user_id})"]
+    if stats:
+        lines.append(f"📥 دانلود کل: {stats['total_downloads']} • "
+                     f"امروز: {stats['today_downloads']} از {_daily_limit()}")
+    lines.append("")
+    buttons = []
+    if total == 0:
+        lines.append("هنوز دانلودی ندارد.")
+    for row in rows:
+        lines.append(list_item_text(row, "fa"))
+        buttons.append([InlineKeyboardButton(
+            text=f"▶️ {button_text(row, 'fa')}",
+            callback_data=f"adm_item|{row['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text="⬅️ جدیدترها", callback_data=f"adm_user|{user_id}|{page - 1}"))
+    if (page + 1) * ADMIN_PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(
+            text="قدیمی‌ترها ➡️", callback_data=f"adm_user|{user_id}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(
+        text="⬅️ بازگشت به کاربران", callback_data="adm_users|total|0")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _admin_reply(message: Message, view) -> None:
+    text, keyboard = view
+    await message.reply(text, reply_markup=keyboard)
+
+
+async def _admin_edit(query: CallbackQuery, view) -> None:
+    if query.message is None:
+        return
+    text, keyboard = view
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest:
+        await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.message(Command("admin"))
+async def admin_cmd(message: Message) -> None:
+    user = message.from_user
+    if not _is_admin(user.id if user else None):
+        await message.reply(t(_user_lang(user), "no_access"))
+        return
+    await _admin_reply(message, _admin_home_view())
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("adm_"))
+async def on_admin_callback(query: CallbackQuery) -> None:
+    if not _is_admin(query.from_user.id):
+        await query.answer(t(_user_lang(query.from_user), "no_access"),
+                           show_alert=True)
+        return
+    data = query.data or ""
+    parts = data.split("|")
+    action = parts[0]
+    await query.answer()
+    if action == "adm_home":
+        await _admin_edit(query, _admin_home_view())
+    elif action == "adm_stats":
+        await _admin_edit(query, _admin_stats_view())
+    elif action == "adm_limit" and len(parts) == 2 and parts[1].isdigit():
+        db.set_setting("daily_limit", parts[1])
+        await _admin_edit(query, _admin_stats_view())
+    elif action == "adm_users" and len(parts) == 3:
+        page = int(parts[2]) if parts[2].isdigit() else 0
+        await _admin_edit(query, _admin_users_view(parts[1], max(0, page)))
+    elif action == "adm_user" and len(parts) == 3:
+        user_id = int(parts[1]) if parts[1].lstrip("-").isdigit() else 0
+        page = int(parts[2]) if parts[2].isdigit() else 0
+        await _admin_edit(query, _admin_user_downloads_view(user_id, max(0, page)))
+    elif action == "adm_item" and len(parts) == 2 and parts[1].isdigit():
+        row = db.get_download_any(int(parts[1]))
+        if not row or query.message is None:
+            return
+        # Re-send the user's file to the admin, from Telegram ids only.
+        entry = {"file_id": row["file_id"], "title": row["title"],
+                 "performer": row.get("performer") or row.get("uploader")}
+        cached = db.cache_get(row["media_id"], row["quality"]) or {}
+        entry["performer"] = entry["performer"] or cached.get("performer")
+        sent = False
+        if row["file_id"]:
+            sent = await _send_cached(query.bot, query.from_user.id, entry,
+                                      cached.get("caption"), kind=row["kind"])
+        if not sent and row["channel_id"] and row["channel_msg_id"]:
+            try:
+                await query.bot.copy_message(
+                    chat_id=query.from_user.id,
+                    from_chat_id=int(row["channel_id"]),
+                    message_id=int(row["channel_msg_id"]))
+                sent = True
+            except TelegramBadRequest:
+                sent = False
+        if not sent:
+            await query.message.reply("😕 این فایل دیگر در دسترس نیست.")
+
+
 OWNER_TELEGRAM_IDS = {647462399, 8172765210}  # SalmaN's accounts (@HugTheWorId, @Sackgasse)
 
 
@@ -462,6 +711,9 @@ async def catch_link(message: Message) -> None:
 
 
 async def _process_link(message: Message, url: str, lang: str) -> None:
+    if message.from_user and _limit_reached(message.from_user.id):
+        await message.reply(_limit_message(lang))
+        return
     source = detect_source(url)
     media_id = make_media_id(url, source)
     status = await message.reply(
@@ -841,10 +1093,13 @@ async def on_quality_choice(query: CallbackQuery) -> None:
     except (ValueError, AttributeError):
         await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
         return
+    lang = _user_lang(query.from_user)
+    if _limit_reached(query.from_user.id):
+        await query.answer(_limit_message(lang), show_alert=True)
+        return
     await query.answer()
     if query.message is None:
         return
-    lang = _user_lang(query.from_user)
     title = ((pending.get(media_id) or {}).get("info") or {}).get("title") or t(lang, "video")
     status = await query.message.reply(render_status(title, "info", lang=lang))
     asyncio.create_task(
@@ -883,10 +1138,13 @@ async def on_audio_choice(query: CallbackQuery) -> None:
     except (ValueError, AttributeError):
         await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
         return
+    lang = _user_lang(query.from_user)
+    if _limit_reached(query.from_user.id):
+        await query.answer(_limit_message(lang), show_alert=True)
+        return
     await query.answer()
     if query.message is None:
         return
-    lang = _user_lang(query.from_user)
     title = ((pending.get(media_id) or {}).get("info") or {}).get("title") or t(lang, "video")
     status = await query.message.reply(
         render_status(title, "info", lang=lang,

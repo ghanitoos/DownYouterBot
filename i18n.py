@@ -108,6 +108,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cmd_downloads": "Meine Downloads anzeigen",
         "cmd_language": "Sprache ändern",
         "cmd_help": "Hilfe anzeigen",
+        "daily_limit_reached": "🌙 Dein Tageslimit von {limit} Downloads ist erreicht. Morgen kannst du wieder {limit} Videos herunterladen!",
+        "no_access": "🔒 Dieser Bereich ist nur für Admins.",
         "unknown_size": "unbekannt",
     },
     "en": {
@@ -183,6 +185,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cmd_downloads": "Show my downloads",
         "cmd_language": "Change language",
         "cmd_help": "Show help",
+        "daily_limit_reached": "🌙 You have reached today's limit of {limit} downloads. Tomorrow you can download {limit} more!",
+        "no_access": "🔒 This area is for admins only.",
         "unknown_size": "unknown",
     },
     "fa": {
@@ -258,6 +262,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cmd_downloads": "نمایش دانلودهای من",
         "cmd_language": "تغییر زبان",
         "cmd_help": "نمایش راهنما",
+        "daily_limit_reached": "🌙 سقف دانلود امروزت ({limit} تا) تمام شد. فردا دوباره می‌توانی {limit} دانلود داشته باشی!",
+        "no_access": "🔒 این بخش فقط برای ادمین‌هاست.",
         "unknown_size": "نامشخص",
     },
     "ru": {
@@ -334,6 +340,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cmd_downloads": "Показать мои загрузки",
         "cmd_language": "Изменить язык",
         "cmd_help": "Показать помощь",
+        "daily_limit_reached": "🌙 Достигнут дневной лимит: {limit} загрузок. Завтра снова можно будет скачать {limit}!",
+        "no_access": "🔒 Этот раздел только для администраторов.",
         "unknown_size": "неизвестно",
     },
     "ar": {
@@ -409,6 +417,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cmd_downloads": "عرض تنزيلاتي",
         "cmd_language": "تغيير اللغة",
         "cmd_help": "عرض المساعدة",
+        "daily_limit_reached": "🌙 وصلت إلى حد اليوم: {limit} تنزيلًا. غدًا يمكنك تنزيل {limit} مرة أخرى!",
+        "no_access": "🔒 هذا القسم للمشرفين فقط.",
         "unknown_size": "غير معروف",
     },
 }
