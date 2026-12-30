@@ -41,6 +41,7 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
+from backup import backup_loop, send_backup
 from db import Database, clamp_page
 from display import button_text, clean_title, display_name, list_item_text
 from config import Settings, load_settings
@@ -655,13 +656,17 @@ _ADMIN_SORTS = {
 ADMIN_PAGE_SIZE = 10
 
 
-def _admin_home_view() -> tuple[str, InlineKeyboardMarkup]:
+def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
     stats = db.stats()
     top_quality = stats["top_quality"]
     top_kind = stats["top_kind"]
     lines = [
         "🛠 پنل مدیریت LoadingDown",
         "",
+    ]
+    if notice:
+        lines += [notice, ""]
+    lines += [
         f"👥 کاربران: {stats['users']}",
         f"🚫 بلاک‌کرده‌ها: {stats.get('blocked_users', 0)}",
         f"📥 دانلود امروز: {stats['downloads_today']}",
@@ -678,6 +683,7 @@ def _admin_home_view() -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
         [InlineKeyboardButton(text="📊 آمار و سقف روزانه", callback_data="adm_stats")],
         [InlineKeyboardButton(text="👑 مدیریت ادمین‌ها", callback_data="adm_admins")],
+        [InlineKeyboardButton(text="🗄️ پشتیبان‌گیری الان", callback_data="adm_backup")],
     ])
     return "\n".join(lines), keyboard
 
@@ -932,6 +938,18 @@ async def on_admin_callback(query: CallbackQuery) -> None:
             "not_found": "ℹ️ این آیدی در لیست ادمین‌ها نبود.",
         }
         await _admin_edit(query, _admin_admins_view(notices[result]))
+    elif action == "adm_backup":
+        # Manual backup: sent to the requesting admin right away. It
+        # does not reset the weekly schedule.
+        try:
+            _, sent = await send_backup(
+                query.bot, db, [query.from_user.id], manual=True)
+            notice = ("✅ پشتیبان دیتابیس برایت ارسال شد." if sent
+                      else "😕 ارسال پشتیبان ناموفق بود.")
+        except Exception:
+            logger.exception("manual backup failed")
+            notice = "😕 پشتیبان‌گیری ناموفق بود."
+        await _admin_edit(query, _admin_home_view(notice))
     elif action == "adm_stats":
         await _admin_edit(query, _admin_stats_view())
     elif action == "adm_limit" and len(parts) == 2 and parts[1].isdigit():
@@ -1715,7 +1733,13 @@ async def main() -> None:
         bot._real_id = me.id
     logger.info("Bot running: @%s (userbot configured: %s)", me.username, settings.userbot_configured)
     await _register_commands(bot)
-    await build_dispatcher().start_polling(bot)
+    # Weekly database backup to the admins; checks at startup (the very
+    # first backup goes out immediately) and then hourly.
+    backup_task = asyncio.create_task(backup_loop(bot, db, _admin_ids))
+    try:
+        await build_dispatcher().start_polling(bot)
+    finally:
+        backup_task.cancel()
 
 
 if __name__ == "__main__":

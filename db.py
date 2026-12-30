@@ -475,6 +475,22 @@ class Database:
             )
             self._conn.commit()
 
+    def backup_to(self, path: Path) -> Path:
+        """Consistent snapshot of the database at ``path``.
+
+        Uses the SQLite backup API under the same lock as every write,
+        so the copy is valid even while the bot is running (never a raw
+        file copy of a WAL database mid-write).
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            dest = sqlite3.connect(path)
+            try:
+                self._conn.backup(dest)
+            finally:
+                dest.close()
+        return path
+
     def daily_limit(self, default: int = 20) -> int:
         raw = self.get_setting("daily_limit")
         try:
