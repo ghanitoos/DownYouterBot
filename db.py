@@ -118,6 +118,7 @@ class Database:
     # Columns added after the first release; ALTER only when missing so
     # existing databases upgrade in place without losing history.
     _EXTRA_COLUMNS = {
+        "users": {"phone": "TEXT"},
         "cache": {"uploader": "TEXT", "duration": "INTEGER",
                   "source": "TEXT", "upload_date": "TEXT"},
         "downloads": {"performer": "TEXT", "uploader": "TEXT",
@@ -153,6 +154,16 @@ class Database:
                 """,
                 (user_id, username, first_name, language, now, now),
             )
+            self._conn.commit()
+
+    def set_phone(self, user_id: int, phone: str,
+                  username: str | None = None,
+                  first_name: str | None = None) -> None:
+        """Store a phone number the user shared via request_contact."""
+        self.upsert_user(user_id, username=username, first_name=first_name)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET phone=? WHERE user_id=?", (phone, user_id))
             self._conn.commit()
 
     # -- global cache (Telegram identifiers only, no local files) ---------

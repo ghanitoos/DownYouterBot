@@ -33,7 +33,10 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
 from db import Database
@@ -118,6 +121,8 @@ def _main_keyboard(lang: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
             InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
         ],
+        [InlineKeyboardButton(text=t(lang, "share_phone_btn"),
+                              callback_data="sharephone")],
     ])
 
 
@@ -194,6 +199,42 @@ async def on_help(query: CallbackQuery) -> None:
     if query.message:
         lang = _user_lang(query.from_user)
         await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+
+
+@router.callback_query(lambda c: c.data == "sharephone")
+async def on_share_phone(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message is None:
+        return
+    lang = _user_lang(query.from_user)
+    # request_contact only works on a reply keyboard, not inline buttons.
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=t(lang, "share_phone_btn"),
+                                  request_contact=True)]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await query.message.reply(t(lang, "share_phone_prompt"),
+                              reply_markup=keyboard)
+
+
+@router.message(lambda m: m.contact is not None)
+async def on_contact(message: Message) -> None:
+    user = message.from_user
+    contact = message.contact
+    if user is None or contact is None:
+        return
+    lang = _user_lang(user)
+    # Only the sender's own number; never store other people's contacts.
+    if contact.user_id != user.id:
+        await message.reply(t(lang, "phone_not_own"),
+                            reply_markup=ReplyKeyboardRemove())
+        return
+    phone = (contact.phone_number or "").strip()
+    if phone and not phone.startswith("+"):
+        phone = "+" + phone
+    db.set_phone(user.id, phone, username=user.username,
+                 first_name=user.first_name)
+    await message.reply(t(lang, "phone_saved"),
+                        reply_markup=ReplyKeyboardRemove())
 
 
 PAGE_SIZE = 10
@@ -307,18 +348,75 @@ async def on_download_item(query: CallbackQuery) -> None:
 # numeric Telegram ids). The file is re-read on every check, so adding an
 # admin needs no restart. No admin id is hardcoded.
 
-def _admin_ids() -> set[int]:
-    ids = set(settings.admin_ids)
+def _admins_path() -> Path:
+    return settings.data_dir / "admins.json"
+
+
+def _file_admin_ids(path: Path | None = None) -> list[int]:
+    """Admin ids stored in admins.json (ordered, de-duplicated)."""
+    path = path or _admins_path()
     try:
-        path = settings.data_dir / "admins.json"
         if path.exists():
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
-                ids |= {int(item) for item in loaded
-                        if isinstance(item, int) or str(item).isdigit()}
+                ids: list[int] = []
+                for item in loaded:
+                    if isinstance(item, int) or str(item).isdigit():
+                        value = int(item)
+                        if value not in ids:
+                            ids.append(value)
+                return ids
     except Exception:
         logger.exception("could not read admins.json")
-    return ids
+    return []
+
+
+def _write_admin_ids(ids: list[int], path: Path | None = None) -> None:
+    """Atomically rewrite admins.json as a JSON list of numeric ids."""
+    path = path or _admins_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ids) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def add_admin_id(new_id: int, path: Path | None = None,
+                 env_ids: set[int] | None = None) -> str:
+    """Add an admin to admins.json. Returns 'added' or 'exists'."""
+    env = set(settings.admin_ids) if env_ids is None else set(env_ids)
+    current = _file_admin_ids(path)
+    if new_id in current or new_id in env:
+        return "exists"
+    current.append(new_id)
+    _write_admin_ids(current, path)
+    return "added"
+
+
+def remove_admin_id(target_id: int, actor_id: int,
+                    path: Path | None = None,
+                    env_ids: set[int] | None = None) -> str:
+    """Remove an admin from admins.json.
+
+    Returns 'removed', 'self' (cannot remove yourself), 'last' (cannot
+    remove the last remaining admin), 'env' (defined via ADMIN_IDS, not
+    removable from the panel) or 'not_found'.
+    """
+    env = set(settings.admin_ids) if env_ids is None else set(env_ids)
+    current = _file_admin_ids(path)
+    if target_id == actor_id:
+        return "self"
+    if target_id in env and target_id not in current:
+        return "env"
+    if target_id not in current:
+        return "not_found"
+    if len(set(current) | env) <= 1:
+        return "last"
+    _write_admin_ids([i for i in current if i != target_id], path)
+    return "removed"
+
+
+def _admin_ids() -> set[int]:
+    return set(settings.admin_ids) | set(_file_admin_ids())
 
 
 def _is_admin(user_id: int | None) -> bool:
@@ -375,6 +473,7 @@ def _admin_home_view() -> tuple[str, InlineKeyboardMarkup]:
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
         [InlineKeyboardButton(text="📊 آمار و سقف روزانه", callback_data="adm_stats")],
+        [InlineKeyboardButton(text="👑 مدیریت ادمین‌ها", callback_data="adm_admins")],
     ])
     return "\n".join(lines), keyboard
 
@@ -419,8 +518,11 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     lines = [f"👥 کاربران ({total}) — سورت: {_ADMIN_SORTS[sort]}", ""]
     buttons = []
     for row in rows:
+        username = f"@{row['username']}" if row.get("username") else "—"
+        phone = row.get("phone") or "—"
         lines.append(
             f"• {_user_label(row)}\n"
+            f"   🆔 {row['user_id']} • {username} • 📱 {phone}\n"
             f"   📥 کل: {row['total_downloads']} • امروز: {row['today_downloads']}"
             f" • آخرین فعالیت: {str(row['last_seen_at'])[:10]}")
         buttons.append([InlineKeyboardButton(
@@ -450,8 +552,11 @@ def _admin_user_downloads_view(user_id: int, page: int):
     rows, total = db.list_downloads(user_id, ADMIN_PAGE_SIZE,
                                     page * ADMIN_PAGE_SIZE)
     header = _user_label(stats) if stats else f"کاربر {user_id}"
-    lines = [f"👤 {header} (آیدی: {user_id})"]
+    lines = [f"👤 {header}"]
     if stats:
+        username = f"@{stats['username']}" if stats.get("username") else "—"
+        phone = stats.get("phone") or "—"
+        lines.append(f"🆔 آیدی: {user_id} • یوزرنیم: {username} • 📱 موبایل: {phone}")
         lines.append(f"📥 دانلود کل: {stats['total_downloads']} • "
                      f"امروز: {stats['today_downloads']} از {_daily_limit()}")
     lines.append("")
@@ -475,6 +580,51 @@ def _admin_user_downloads_view(user_id: int, page: int):
     buttons.append([InlineKeyboardButton(
         text="⬅️ بازگشت به کاربران", callback_data="adm_users|total|0")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# Admins waiting to send a numeric id for a new admin: user_id -> expiry.
+_AWAITING_ADMIN_ID: dict[int, float] = {}
+_AWAITING_ADMIN_TTL = 300  # seconds
+
+
+def _admin_display(admin_id: int) -> str:
+    stats = db.get_user_stats(admin_id)
+    if stats:
+        return f"{_user_label(stats)} (آیدی: {admin_id})"
+    return f"آیدی: {admin_id}"
+
+
+def _admin_admins_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    file_ids = _file_admin_ids()
+    env_ids = sorted(set(settings.admin_ids) - set(file_ids))
+    lines = ["👑 مدیریت ادمین‌ها", ""]
+    if notice:
+        lines += [notice, ""]
+    buttons = []
+    for admin_id in file_ids:
+        lines.append(f"👑 {_admin_display(admin_id)}")
+        buttons.append([InlineKeyboardButton(
+            text=f"🗑 حذف {_admin_display(admin_id)}",
+            callback_data=f"adm_admin_del|{admin_id}")])
+    for admin_id in env_ids:
+        lines.append(f"👑 {_admin_display(admin_id)} (از تنظیمات سرور)")
+    if not file_ids and not env_ids:
+        lines.append("هنوز ادمینی تعریف نشده است.")
+    buttons.append([InlineKeyboardButton(
+        text="➕ افزودن ادمین", callback_data="adm_admin_add")])
+    buttons.append([InlineKeyboardButton(text="⬅️ بازگشت", callback_data="adm_home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _admin_delete_confirm_view(target_id: int):
+    text = (f"⚠️ ادمین «{_admin_display(target_id)}» حذف شود؟\n"
+            "دسترسی او به پنل مدیریت بلافاصله قطع می‌شود.")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ بله، حذف کن",
+                              callback_data=f"adm_admin_del_yes|{target_id}")],
+        [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
+    ])
+    return text, keyboard
 
 
 async def _admin_reply(message: Message, view) -> None:
@@ -512,7 +662,43 @@ async def on_admin_callback(query: CallbackQuery) -> None:
     action = parts[0]
     await query.answer()
     if action == "adm_home":
+        _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
         await _admin_edit(query, _admin_home_view())
+    elif action == "adm_admins":
+        _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
+        await _admin_edit(query, _admin_admins_view())
+    elif action == "adm_admin_add":
+        _AWAITING_ADMIN_ID[query.from_user.id] = time.time() + _AWAITING_ADMIN_TTL
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
+        ])
+        await _admin_edit(query, (
+            "➕ افزودن ادمین\n\n"
+            "آیدی عددی تلگرام شخص جدید را در پیام بعدی بفرست.\n"
+            "(مثلاً 123456789 — اگر آیدی را نمی‌دانی، از خودش بخواه "
+            "یک بار به ربات پیام بدهد و آیدی‌اش را از لیست کاربران بردار)",
+            keyboard))
+    elif action == "adm_admin_del" and len(parts) == 2 and parts[1].isdigit():
+        target_id = int(parts[1])
+        if target_id == query.from_user.id:
+            await _admin_edit(query, _admin_admins_view(
+                "⛔ نمی‌توانی خودت را از ادمین‌ها حذف کنی."))
+        elif len(_admin_ids()) <= 1:
+            await _admin_edit(query, _admin_admins_view(
+                "⛔ آخرین ادمین قابل حذف نیست تا پنل قفل نشود."))
+        else:
+            await _admin_edit(query, _admin_delete_confirm_view(target_id))
+    elif action == "adm_admin_del_yes" and len(parts) == 2 and parts[1].isdigit():
+        target_id = int(parts[1])
+        result = remove_admin_id(target_id, query.from_user.id)
+        notices = {
+            "removed": f"✅ {_admin_display(target_id)} از ادمین‌ها حذف شد.",
+            "self": "⛔ نمی‌توانی خودت را از ادمین‌ها حذف کنی.",
+            "last": "⛔ آخرین ادمین قابل حذف نیست تا پنل قفل نشود.",
+            "env": "⛔ این ادمین از تنظیمات سرور تعریف شده و از پنل حذف نمی‌شود.",
+            "not_found": "ℹ️ این آیدی در لیست ادمین‌ها نبود.",
+        }
+        await _admin_edit(query, _admin_admins_view(notices[result]))
     elif action == "adm_stats":
         await _admin_edit(query, _admin_stats_view())
     elif action == "adm_limit" and len(parts) == 2 and parts[1].isdigit():
@@ -549,6 +735,50 @@ async def on_admin_callback(query: CallbackQuery) -> None:
                 sent = False
         if not sent:
             await query.message.reply("😕 این فایل دیگر در دسترس نیست.")
+
+
+def _awaiting_admin_id(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    expiry = _AWAITING_ADMIN_ID.get(user_id)
+    if expiry is None:
+        return False
+    if time.time() > expiry:
+        _AWAITING_ADMIN_ID.pop(user_id, None)
+        return False
+    return True
+
+
+@router.message(lambda m: bool(m.text) and not m.text.startswith("/")
+                and _awaiting_admin_id(m.from_user.id if m.from_user else None))
+async def receive_new_admin_id(message: Message) -> None:
+    """Next message from an admin who tapped «افزودن ادمین»: numeric id."""
+    user = message.from_user
+    if user is None or not _is_admin(user.id):
+        _AWAITING_ADMIN_ID.pop(user.id if user else 0, None)
+        return
+    text = (message.text or "").strip()
+    # Accept a bare numeric id (also inside a forwarded info text with Id:).
+    match = re.fullmatch(r"\d{5,15}", text) or re.search(
+        r"(?i)\bid\s*:\s*(\d{5,15})", text)
+    if not match:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
+        ])
+        await message.reply(
+            "⚠️ آیدی معتبر نیست؛ فقط آیدی عددی تلگرام را بفرست "
+            "(مثلاً 123456789) یا انصراف را بزن.",
+            reply_markup=keyboard)
+        return
+    new_id = int(match.group(1) if match.lastindex else match.group(0))
+    _AWAITING_ADMIN_ID.pop(user.id, None)
+    result = add_admin_id(new_id)
+    if result == "exists":
+        notice = f"ℹ️ {_admin_display(new_id)} از قبل ادمین است."
+    else:
+        notice = f"✅ {_admin_display(new_id)} به ادمین‌ها اضافه شد."
+    text_out, keyboard = _admin_admins_view(notice)
+    await message.reply(text_out, reply_markup=keyboard)
 
 
 OWNER_TELEGRAM_IDS = {647462399, 8172765210}  # SalmaN's accounts (@HugTheWorId, @Sackgasse)
