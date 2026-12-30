@@ -29,15 +29,16 @@ class Cache:
         tmp.replace(self.meta_path)
 
     @staticmethod
-    def key(video_id: str, quality: int) -> str:
+    def key(video_id: str, quality: int | str) -> str:
         return f"{video_id}:{quality}"
 
-    def get(self, video_id: str, quality: int) -> dict | None:
+    def get(self, video_id: str, quality: int | str) -> dict | None:
         return self._read_meta().get(self.key(video_id, quality))
 
-    def store(self, video_id: str, quality: int, *, file_id: str | None = None,
+    def store(self, video_id: str, quality: int | str, *, file_id: str | None = None,
               caption: str | None = None, path: str | None = None,
-              channel_msg_id: int | None = None, channel_id: int | None = None) -> None:
+              channel_msg_id: int | None = None, channel_id: int | None = None,
+              title: str | None = None, performer: str | None = None) -> None:
         with _lock:
             meta = self._read_meta()
             entry = meta.get(self.key(video_id, quality), {})
@@ -51,11 +52,15 @@ class Cache:
                 entry["channel_msg_id"] = channel_msg_id
             if channel_id:
                 entry["channel_id"] = channel_id
+            if title:
+                entry["title"] = title
+            if performer:
+                entry["performer"] = performer
             entry["updated_at"] = datetime.now(timezone.utc).isoformat()
             meta[self.key(video_id, quality)] = entry
             self._write_meta(meta)
 
-    def log_download(self, telegram_id: int, video_id: str, quality: int) -> None:
+    def log_download(self, telegram_id: int, video_id: str, quality: int | str) -> None:
         record = {
             "telegram_id": telegram_id,
             "video_id": video_id,

@@ -72,14 +72,14 @@ def _pick_channel(settings: Settings) -> tuple[int, Path | None, list]:
 
 async def upload_to_channel(
     settings: Settings, file_path: Path, caption: str | None,
-    progress_cb=None,
+    progress_cb=None, title: str | None = None, performer: str | None = None,
 ) -> tuple[int, int]:
     """Upload file to a randomly picked cache channel.
 
     Returns (channel_id, message_id).
     """
     from telethon import TelegramClient
-    from telethon.tl.types import DocumentAttributeVideo
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
 
     # Probe video metadata so Telegram treats the upload as a streamable
     # video (inline play) instead of a generic document that must be
@@ -91,23 +91,38 @@ async def upload_to_channel(
 
         probe = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height",
+                "ffprobe", "-v", "error",
+                "-show_entries", "stream=codec_type,width,height",
                 "-show_entries", "format=duration",
                 "-of", "json", str(file_path),
             ],
             capture_output=True, text=True, timeout=30,
         )
         info = json.loads(probe.stdout or "{}")
-        stream = (info.get("streams") or [{}])[0]
+        streams = info.get("streams") or []
         duration = float((info.get("format") or {}).get("duration") or 0)
-        if stream.get("width") and stream.get("height"):
+        video_stream = next(
+            (s for s in streams if s.get("codec_type") == "video"
+             and s.get("width") and s.get("height")), None)
+        audio_stream = next(
+            (s for s in streams if s.get("codec_type") == "audio"), None)
+        if video_stream:
             attributes = [
                 DocumentAttributeVideo(
                     duration=int(duration),
-                    w=int(stream["width"]),
-                    h=int(stream["height"]),
+                    w=int(video_stream["width"]),
+                    h=int(video_stream["height"]),
                     supports_streaming=True,
+                )
+            ]
+        elif audio_stream:
+            # Audio-only file: mark it so Telegram shows it in the
+            # music player with title/performer instead of a document.
+            attributes = [
+                DocumentAttributeAudio(
+                    duration=int(duration),
+                    title=(title or file_path.stem)[:64],
+                    performer=(performer or None),
                 )
             ]
     except Exception:

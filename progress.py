@@ -76,11 +76,13 @@ def render_status(
     speed: float | int | None = None,
     eta: float | int | None = None,
     lang: str = "fa",
+    stages: tuple[str, ...] | None = None,
 ) -> str:
     lines = [f"🎬 {title}" if title else t(lang, "processing")]
-    current = STAGE_KEYS.index(stage) if stage in STAGE_KEYS else 0
+    stage_keys = stages or STAGE_KEYS
+    current = stage_keys.index(stage) if stage in stage_keys else 0
     marks = []
-    for idx, key in enumerate(STAGE_KEYS):
+    for idx, key in enumerate(stage_keys):
         label = t(lang, f"stage_{key}")
         if idx < current:
             marks.append(f"✅ {label}")

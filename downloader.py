@@ -204,3 +204,140 @@ def _download_sync(settings: Settings, url: str, video_id: str, quality: int,
 async def download_video(settings: Settings, url: str, video_id: str, quality: int,
                          progress_cb=None) -> Path:
     return await asyncio.to_thread(_download_sync, settings, url, video_id, quality, progress_cb)
+
+
+AUDIO_BITRATES = (64, 128, 192, 320)
+
+
+def audio_cache_key(kbps: int) -> str:
+    """Cache key suffix for audio, kept apart from video qualities."""
+    return f"audio{kbps}"
+
+
+def build_audio_caption(info: dict | None, url: str, kbps: int) -> str:
+    if not info:
+        return f"Source: {url}\nAudio: {kbps} kbps"
+    lines: list[str] = []
+    if info.get("title"):
+        lines.append(str(info["title"]))
+    desc = (info.get("description") or "").strip()
+    if desc:
+        lines.append(desc[:200] + ("..." if len(desc) > 200 else ""))
+    if info.get("uploader"):
+        lines.append(f"By: {info['uploader']}")
+    lines.append(f"🎵 Audio: {kbps} kbps")
+    lines.append(f"Source: {url}")
+    return "\n\n".join(lines)[:1024]
+
+
+def _audio_progress_hook(progress_cb):
+    def _hook(status: dict) -> None:
+        try:
+            if status.get("status") == "downloading":
+                total = status.get("total_bytes") or status.get("total_bytes_estimate")
+                downloaded = status.get("downloaded_bytes") or 0
+                progress_cb({
+                    "stage": "download",
+                    "percent": (downloaded / total * 100) if total else None,
+                    "downloaded": downloaded,
+                    "total": total,
+                    "speed": status.get("speed"),
+                    "eta": status.get("eta"),
+                })
+            elif status.get("status") == "finished":
+                progress_cb({"stage": "convert", "percent": None})
+        except Exception:
+            pass
+
+    return _hook
+
+
+def _download_audio_once_sync(
+    settings: Settings, url: str, media_id: str, kbps: int,
+    player_clients: list[str] | None,
+    progress_cb=None, convert: bool = True,
+) -> Path:
+    settings.cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{media_id}_{audio_cache_key(kbps)}"
+    target = settings.cache_dir / f"{stem}.mp3"
+    if target.exists() and target.stat().st_size > 0:
+        return target
+    opts = {
+        **_base_opts(settings, player_clients),
+        # Best available audio; if the source is weaker than the chosen
+        # bitrate, ffmpeg simply encodes what exists (no fake upscale
+        # beyond the requested cap).
+        "format": "bestaudio/best",
+        "outtmpl": str(settings.cache_dir / f"{stem}.%(ext)s"),
+        "max_filesize": settings.max_filesize,
+    }
+    if convert:
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": str(kbps),
+            },
+            {"key": "FFmpegMetadata"},
+        ]
+        if progress_cb is not None:
+            def _pp_hook(status: dict) -> None:
+                try:
+                    if status.get("status") == "started":
+                        progress_cb({"stage": "convert", "percent": None})
+                    elif status.get("status") == "finished":
+                        progress_cb({"stage": "convert", "percent": 100})
+                except Exception:
+                    pass
+
+            opts["postprocessor_hooks"] = [_pp_hook]
+    if progress_cb is not None:
+        opts["progress_hooks"] = [_audio_progress_hook(progress_cb)]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        downloaded = Path(ydl.prepare_filename(info))
+    if convert:
+        # FFmpegExtractAudio replaces the extension with .mp3
+        mp3 = downloaded.with_suffix(".mp3")
+        if mp3.exists() and mp3.stat().st_size > 0:
+            if mp3 != target:
+                mp3.replace(target)
+            return target
+        if target.exists() and target.stat().st_size > 0:
+            return target
+        raise FileNotFoundError(f"audio conversion produced no mp3 for {media_id}@{kbps}")
+    # No-conversion fallback (e.g. m4a): keep whatever yt-dlp produced.
+    candidates = [c for c in sorted(settings.cache_dir.glob(f"{stem}.*"))
+                  if c.suffix not in (".part", ".ytdl") and c.stat().st_size > 0]
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError(f"audio download produced no file for {media_id}@{kbps}")
+
+
+def _download_audio_sync(settings: Settings, url: str, media_id: str, kbps: int,
+                         progress_cb=None) -> Path:
+    from links import detect_source
+
+    attempts = _PLAYER_CLIENT_ATTEMPTS if detect_source(url) == "youtube" else [None, None]
+    last_error: Exception | None = None
+    for attempt, clients in enumerate(attempts):
+        if attempt:
+            time.sleep(2 * attempt)
+        try:
+            return _download_audio_once_sync(
+                settings, url, media_id, kbps, clients, progress_cb)
+        except Exception as exc:  # bot check / 403 / conversion: retry
+            last_error = exc
+    # Last resort: keep the original audio container (usually m4a).
+    try:
+        return _download_audio_once_sync(
+            settings, url, media_id, kbps, None, progress_cb, convert=False)
+    except Exception:
+        assert last_error is not None
+        raise last_error
+
+
+async def download_audio(settings: Settings, url: str, media_id: str, kbps: int,
+                         progress_cb=None) -> Path:
+    return await asyncio.to_thread(
+        _download_audio_sync, settings, url, media_id, kbps, progress_cb)

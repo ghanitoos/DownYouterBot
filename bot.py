@@ -36,7 +36,15 @@ from aiogram.types import (
 
 from cache import Cache
 from config import Settings, load_settings
-from downloader import build_caption, download_video, extract_metadata
+from downloader import (
+    AUDIO_BITRATES,
+    audio_cache_key,
+    build_audio_caption,
+    build_caption,
+    download_audio,
+    download_video,
+    extract_metadata,
+)
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
 from progress import format_bytes, format_duration, render_status
@@ -281,6 +289,24 @@ def _quality_keyboard(media_id: str, qualities: list[int], info: dict | None, la
             label += f" • ~{format_bytes(size, lang)}"
         buttons.append(InlineKeyboardButton(text=label, callback_data=f"dl|{media_id}|{quality}"))
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton(
+        text=t(lang, "audio_only_btn"), callback_data=f"audio|{media_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _audio_keyboard(media_id: str, info: dict | None, lang: str) -> InlineKeyboardMarkup:
+    duration = (info or {}).get("duration") or 0
+    buttons = []
+    for kbps in AUDIO_BITRATES:
+        label = f"🎵 {kbps} kbps"
+        if duration:
+            approx = int(duration * kbps * 1000 / 8)
+            label += f" • ~{format_bytes(approx, lang)}"
+        buttons.append(InlineKeyboardButton(
+            text=label, callback_data=f"dl_audio|{media_id}|{kbps}"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton(
+        text=t(lang, "back_btn"), callback_data=f"again|{media_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -374,10 +400,15 @@ def _friendly_error(source: str, text: str, lang: str) -> str:
 class ProgressReporter:
     """Edits one status message with stage + progress, throttled."""
 
-    def __init__(self, message: Message, title: str, lang: str = "en"):
+    def __init__(self, message: Message, title: str, lang: str = "en",
+                 kind: str = "video"):
         self.message = message
         self.title = title
         self.lang = lang
+        self.stages = (
+            ("info", "download", "convert", "upload", "send")
+            if kind == "audio" else None
+        )
         self.loop = asyncio.get_running_loop()
         self._last_edit = 0.0
         self._last_percent: float | None = None
@@ -392,7 +423,7 @@ class ProgressReporter:
                     return
                 if abs(percent - self._last_percent) < 5:
                     return
-        text = render_status(self.title, stage, percent, downloaded, total, speed, eta, lang=self.lang)
+        text = render_status(self.title, stage, percent, downloaded, total, speed, eta, lang=self.lang, stages=self.stages)
         if text == self._last_text:
             return
         self._last_text = text
@@ -433,18 +464,27 @@ def _file_id_of(message) -> str | None:
     video = getattr(message, "video", None)
     if video:
         return video.file_id
+    audio = getattr(message, "audio", None)
+    if audio:
+        return audio.file_id
     document = getattr(message, "document", None)
     if document:
         return document.file_id
     return None
 
 
-async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None) -> bool:
+async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None,
+                       kind: str = "video") -> bool:
     file_id = entry.get("file_id")
     if not file_id:
         return False
     try:
-        await bot.send_video(chat_id=user_id, video=file_id, caption=caption)
+        if kind == "audio":
+            await bot.send_audio(
+                chat_id=user_id, audio=file_id, caption=caption,
+                title=entry.get("title"), performer=entry.get("performer"))
+        else:
+            await bot.send_video(chat_id=user_id, video=file_id, caption=caption)
         return True
     except TelegramBadRequest:
         try:
@@ -454,14 +494,18 @@ async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None)
             return False
 
 
-async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int,
-                   path: Path, caption: str, reporter: ProgressReporter) -> None:
+async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
+                   path: Path, caption: str, reporter: ProgressReporter,
+                   kind: str = "video", title: str | None = None,
+                   performer: str | None = None,
+                   duration: int | None = None) -> None:
     """Send the downloaded file to the user, via channel+userbot if configured."""
     if settings.userbot_configured:
         try:
             await reporter.update("upload", percent=0, force=True)
             channel_id, channel_msg_id = await upload_to_channel(
-                settings, path, caption, progress_cb=reporter.upload_progress
+                settings, path, caption, progress_cb=reporter.upload_progress,
+                title=title, performer=performer,
             )
         except Exception:
             if path.stat().st_size > 49_000_000:
@@ -476,22 +520,31 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int,
             )
             cache.store(media_id, quality, file_id=_file_id_of(copied),
                         channel_msg_id=channel_msg_id, channel_id=channel_id,
-                        caption=caption, path=str(path))
+                        caption=caption, path=str(path),
+                        title=title, performer=performer)
             return
     if path.stat().st_size > settings.max_filesize:
         raise RuntimeError("file is larger than direct-send limit (too large)")
     await reporter.update("send", force=True)
     try:
-        sent = await bot.send_video(
-            chat_id=user_id, video=FSInputFile(path), caption=caption, supports_streaming=True
-        )
+        if kind == "audio":
+            sent = await bot.send_audio(
+                chat_id=user_id, audio=FSInputFile(path), caption=caption,
+                title=title, performer=performer, duration=duration,
+            )
+        else:
+            sent = await bot.send_video(
+                chat_id=user_id, video=FSInputFile(path), caption=caption,
+                supports_streaming=True,
+            )
     except TelegramBadRequest:
         sent = await bot.send_document(chat_id=user_id, document=FSInputFile(path), caption=caption)
-    cache.store(media_id, quality, file_id=_file_id_of(sent), caption=caption, path=str(path))
+    cache.store(media_id, quality, file_id=_file_id_of(sent), caption=caption,
+                path=str(path), title=title, performer=performer)
 
 
-async def _finish(bot: Bot, user_id: int, media_id: str, quality: int,
-                  status: Message, lang: str) -> None:
+async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
+                  status: Message, lang: str, kind: str = "video") -> None:
     cache.log_download(user_id, media_id, quality)
     try:
         await status.delete()
@@ -500,21 +553,28 @@ async def _finish(bot: Bot, user_id: int, media_id: str, quality: int,
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=t(lang, "again_btn"), callback_data=f"again|{media_id}"),
     ]])
-    await bot.send_message(user_id, t(lang, "done"), reply_markup=keyboard)
+    await bot.send_message(user_id, t(lang, "done_audio" if kind == "audio" else "done"), reply_markup=keyboard)
 
 
 async def _background_download(bot: Bot, user_id: int, media_id: str, quality: int,
-                               status: Message, lang: str) -> None:
+                               status: Message, lang: str,
+                               kind: str = "video") -> None:
+    # quality is the video height for kind="video", kbps for kind="audio".
+    cache_quality: int | str = audio_cache_key(quality) if kind == "audio" else quality
     request = pending.get(media_id) or {}
     url = request.get("url") or f"https://www.youtube.com/watch?v={media_id}"
     source = request.get("source") or detect_source(url)
-    title = (request.get("info") or {}).get("title") or t(lang, "video")
-    reporter = ProgressReporter(status, title, lang)
+    info = request.get("info") or {}
+    title = info.get("title") or t(lang, "video")
+    performer = info.get("uploader")
+    duration = int(info["duration"]) if info.get("duration") else None
+    reporter = ProgressReporter(status, title, lang, kind=kind)
     try:
-        entry = cache.get(media_id, quality) or {}
+        entry = cache.get(media_id, cache_quality) or {}
         caption = entry.get("caption")
-        if entry.get("file_id") and await _send_cached(bot, user_id, entry, caption):
-            await _finish(bot, user_id, media_id, quality, status, lang)
+        if entry.get("file_id") and await _send_cached(
+                bot, user_id, entry, caption, kind=kind):
+            await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
             return
         if entry.get("channel_msg_id"):
             channel_id = entry.get("channel_id") or settings.down_channel
@@ -525,34 +585,57 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                     chat_id=user_id, from_chat_id=channel_id,
                     message_id=int(entry["channel_msg_id"]),
                 )
-                await _finish(bot, user_id, media_id, quality, status, lang)
+                await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
                 return
             except TelegramBadRequest:
                 pass
 
         await reporter.update("info", force=True)
-        cached_path = settings.cache_dir / f"{media_id}_{quality}.mp4"
-        if cached_path.exists() and cached_path.stat().st_size > 0:
-            path = cached_path
-            await reporter.update("prepare", percent=100, force=True)
+        if kind == "audio":
+            cached_candidates = [
+                c for c in sorted(settings.cache_dir.glob(f"{media_id}_{cache_quality}.*"))
+                if c.suffix not in (".part", ".ytdl") and c.stat().st_size > 0
+            ]
+        else:
+            cached = settings.cache_dir / f"{media_id}_{quality}.mp4"
+            cached_candidates = [cached] if cached.exists() and cached.stat().st_size > 0 else []
+        if cached_candidates:
+            path = cached_candidates[0]
+            await reporter.update(
+                "convert" if kind == "audio" else "prepare", percent=100, force=True)
         else:
             await reporter.update("download", percent=0, force=True)
-            path = await download_video(
-                settings, url, media_id, quality, progress_cb=reporter.from_thread
-            )
-            await reporter.update("prepare", percent=100, force=True)
+            if kind == "audio":
+                path = await download_audio(
+                    settings, url, media_id, quality, progress_cb=reporter.from_thread
+                )
+            else:
+                path = await download_video(
+                    settings, url, media_id, quality, progress_cb=reporter.from_thread
+                )
+            await reporter.update(
+                "convert" if kind == "audio" else "prepare", percent=100, force=True)
 
         if not caption:
-            info = request.get("info")
-            if not info or not info.get("title"):
-                info = await extract_metadata(settings, url)
-            caption = build_caption(info, url, quality)
-        cache.store(media_id, quality, caption=caption, path=str(path))
+            if not info.get("title"):
+                info = await extract_metadata(settings, url) or {}
+                title = info.get("title") or title
+                performer = info.get("uploader") or performer
+                duration = int(info["duration"]) if info.get("duration") else duration
+            caption = (build_audio_caption(info, url, quality) if kind == "audio"
+                       else build_caption(info, url, quality))
+        cache.store(media_id, cache_quality, caption=caption, path=str(path),
+                    title=title if kind == "audio" else None,
+                    performer=performer if kind == "audio" else None)
 
-        await _deliver(bot, user_id, media_id, quality, path, caption, reporter)
-        await _finish(bot, user_id, media_id, quality, status, lang)
+        await _deliver(bot, user_id, media_id, cache_quality, path, caption, reporter,
+                       kind=kind,
+                       title=title if kind == "audio" else None,
+                       performer=performer if kind == "audio" else None,
+                       duration=duration if kind == "audio" else None)
+        await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
     except Exception as exc:  # noqa: BLE001 - report to user, log details
-        logger.exception("download failed for %s@%s", media_id, quality)
+        logger.exception("download failed for %s@%s", media_id, cache_quality)
         await _edit_safe(status, _friendly_error(source, str(exc), lang))
 
 
@@ -585,6 +668,51 @@ async def on_quality_choice(query: CallbackQuery) -> None:
     status = await query.message.reply(render_status(title, "info", lang=lang))
     asyncio.create_task(
         _background_download(query.bot, query.from_user.id, media_id, quality, status, lang)
+    )
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("audio|"))
+async def on_audio_menu(query: CallbackQuery) -> None:
+    media_id = (query.data or "").split("|", 1)[1]
+    await query.answer()
+    if query.message is None:
+        return
+    lang = _user_lang(query.from_user)
+    request = pending.get(media_id) or {}
+    if not request:
+        await query.message.reply(t(lang, "resend_link"))
+        return
+    info = request.get("info") or {}
+    title = info.get("title") or t(lang, "video")
+    text = f"🎵 {title}\n\n{t(lang, 'choose_audio_quality')}"
+    keyboard = _audio_keyboard(media_id, info, lang)
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest:
+        await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("dl_audio|"))
+async def on_audio_choice(query: CallbackQuery) -> None:
+    try:
+        _, media_id, kbps_raw = (query.data or "").split("|", 2)
+        kbps = int(kbps_raw)
+        if kbps not in AUDIO_BITRATES:
+            raise ValueError(kbps)
+    except (ValueError, AttributeError):
+        await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
+        return
+    await query.answer()
+    if query.message is None:
+        return
+    lang = _user_lang(query.from_user)
+    title = ((pending.get(media_id) or {}).get("info") or {}).get("title") or t(lang, "video")
+    status = await query.message.reply(
+        render_status(title, "info", lang=lang,
+                      stages=("info", "download", "convert", "upload", "send")))
+    asyncio.create_task(
+        _background_download(query.bot, query.from_user.id, media_id, kbps,
+                             status, lang, kind="audio")
     )
 
 
