@@ -15,10 +15,10 @@ def local_number(lang: str, value: int | float) -> str:
     return fa_number(value) if lang == "fa" else str(value)
 
 
-def progress_bar(percent: float, width: int = 10) -> str:
+def progress_bar(percent: float, width: int = 14) -> str:
     percent = max(0.0, min(100.0, percent))
     filled = round(percent / 100 * width)
-    return "▰" * filled + "▱" * (width - filled)
+    return "█" * filled + "░" * (width - filled)
 
 
 def format_bytes(num: float | int | None, lang: str = "fa") -> str:
@@ -78,38 +78,37 @@ def render_status(
     lang: str = "fa",
     stages: tuple[str, ...] | None = None,
 ) -> str:
-    lines = [f"🎬 {title}" if title else t(lang, "processing")]
+    # Modern card layout: title, divider, one stage per line (no RTL wrap
+    # mess), a clean block bar, then stats each on its own line.
+    lines = [f"🎬 {title}" if title else t(lang, "processing"), "─" * 18]
     stage_keys = stages or STAGE_KEYS
     current = stage_keys.index(stage) if stage in stage_keys else 0
-    marks = []
     for idx, key in enumerate(stage_keys):
         label = t(lang, f"stage_{key}")
         if idx < current:
-            marks.append(f"✅ {label}")
+            lines.append(f"✅ {label}")
         elif idx == current:
-            marks.append(f"⏳ {label}")
+            lines.append(f"🔄 {label} …")
         else:
-            marks.append(f"▫️ {label}")
-    # Arrow points in reading direction: ← for RTL (fa/ar), → otherwise.
-    arrow = " ← " if lang in ("fa", "ar") else " → "
-    lines.append(arrow.join(marks))
+            lines.append(f"⚪ {label}")
     if percent is not None:
         sign = "٪" if lang in ("fa", "ar") else "%"
+        lines.append("")
         lines.append(
-            f"{progress_bar(percent)} {local_number(lang, int(round(percent)))}{sign}"
+            f"{progress_bar(percent)}  {local_number(lang, int(round(percent)))}{sign}"
         )
-    details = []
     if downloaded is not None and total:
-        details.append(t(lang, "of", done=format_bytes(downloaded, lang),
-                         total=format_bytes(total, lang)))
+        lines.append("📦 " + t(lang, "of", done=format_bytes(downloaded, lang),
+                                total=format_bytes(total, lang)))
     elif downloaded is not None:
-        details.append(format_bytes(downloaded, lang))
+        lines.append(f"📦 {format_bytes(downloaded, lang)}")
+    stats = []
     if speed:
-        details.append(t(lang, "speed_label", speed=format_speed(speed, lang)))
+        stats.append("⚡ " + t(lang, "speed_label", speed=format_speed(speed, lang)))
     if eta is not None and percent is not None and percent < 100:
         eta_text = format_eta(eta, lang)
         if eta_text:
-            details.append(t(lang, "eta_label", eta=eta_text))
-    if details:
-        lines.append(" • ".join(details))
+            stats.append("⏱ " + t(lang, "eta_label", eta=eta_text))
+    if stats:
+        lines.append("   ".join(stats))
     return "\n".join(lines)
