@@ -34,6 +34,17 @@ def berlin_day_bounds(now: datetime | None = None) -> tuple[str, str]:
     return (start_local.astimezone(timezone.utc).isoformat(),
             end_local.astimezone(timezone.utc).isoformat())
 
+def clamp_page(total: int, page: int, page_size: int) -> int:
+    """Last valid page index for total items (0 when empty).
+
+    Used after deleting an item so an emptied last page falls back to
+    the previous one instead of showing a blank list.
+    """
+    if total <= 0 or page_size <= 0:
+        return 0
+    return max(0, min(page, (total - 1) // page_size))
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     user_id     INTEGER PRIMARY KEY,
@@ -78,7 +89,8 @@ CREATE TABLE IF NOT EXISTS downloads (
     file_id        TEXT,
     channel_id     INTEGER,
     channel_msg_id INTEGER,
-    created_at     TEXT NOT NULL
+    created_at     TEXT NOT NULL,
+    deleted_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_downloads_user_date
     ON downloads(user_id, created_at DESC);
@@ -123,7 +135,7 @@ class Database:
                   "source": "TEXT", "upload_date": "TEXT"},
         "downloads": {"performer": "TEXT", "uploader": "TEXT",
                       "duration": "INTEGER", "source": "TEXT",
-                      "upload_date": "TEXT"},
+                      "upload_date": "TEXT", "deleted_at": "TEXT"},
     }
 
     def _migrate_columns(self) -> None:
@@ -255,11 +267,13 @@ class Database:
                        offset: int = 0) -> tuple[list[dict], int]:
         with self._lock:
             total = self._conn.execute(
-                "SELECT COUNT(*) FROM downloads WHERE user_id=?", (user_id,)
+                "SELECT COUNT(*) FROM downloads "
+                "WHERE user_id=? AND deleted_at IS NULL", (user_id,)
             ).fetchone()[0]
             rows = self._conn.execute(
                 """
-                SELECT * FROM downloads WHERE user_id=?
+                SELECT * FROM downloads
+                WHERE user_id=? AND deleted_at IS NULL
                 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
                 """,
                 (user_id, limit, offset),
@@ -269,7 +283,8 @@ class Database:
     def get_download(self, download_id: int, user_id: int) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM downloads WHERE id=? AND user_id=?",
+                "SELECT * FROM downloads WHERE id=? AND user_id=? "
+                "AND deleted_at IS NULL",
                 (download_id, user_id),
             ).fetchone()
         return dict(row) if row else None
@@ -278,9 +293,48 @@ class Database:
         """Any user's download row (admin panel only)."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM downloads WHERE id=?", (download_id,)
+                "SELECT * FROM downloads WHERE id=? AND deleted_at IS NULL",
+                (download_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    # -- deleting history items (soft delete) -------------------------------
+    # Deletion only hides the item from that user's history. The row is
+    # kept with deleted_at set so today's deliveries still count toward
+    # the daily limit (deleting must not free quota), and the global
+    # cache / channel file are never touched.
+    def delete_download(self, download_id: int, user_id: int) -> bool:
+        """Hide one history item; only its owner can delete it."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE downloads SET deleted_at=? "
+                "WHERE id=? AND user_id=? AND deleted_at IS NULL",
+                (_now(), download_id, user_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_download_any(self, download_id: int) -> bool:
+        """Hide any user's history item (admin panel only)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE downloads SET deleted_at=? "
+                "WHERE id=? AND deleted_at IS NULL",
+                (_now(), download_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_all_downloads(self, user_id: int) -> int:
+        """Hide a user's whole history; returns how many items were hidden."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE downloads SET deleted_at=? "
+                "WHERE user_id=? AND deleted_at IS NULL",
+                (_now(), user_id),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
 
     # -- daily limit --------------------------------------------------------
     def count_downloads_between(self, user_id: int, start_iso: str,
@@ -294,7 +348,11 @@ class Database:
 
     def count_downloads_today(self, user_id: int,
                               now: datetime | None = None) -> int:
-        """Deliveries today (Europe/Berlin), cache hits included."""
+        """Deliveries today (Europe/Berlin), cache hits included.
+
+        Soft-deleted history items still count: deleting an item from
+        the history must not free today's quota.
+        """
         start, end = berlin_day_bounds(now)
         return self.count_downloads_between(user_id, start, end)
 
@@ -344,13 +402,15 @@ class Database:
                 f"""
                 SELECT u.*,
                     (SELECT COUNT(*) FROM downloads d
-                     WHERE d.user_id = u.user_id) AS total_downloads,
+                     WHERE d.user_id = u.user_id
+                       AND d.deleted_at IS NULL) AS total_downloads,
                     (SELECT COUNT(*) FROM downloads d
                      WHERE d.user_id = u.user_id
                        AND d.created_at >= ? AND d.created_at < ?)
                         AS today_downloads,
                     (SELECT MAX(d.created_at) FROM downloads d
-                     WHERE d.user_id = u.user_id) AS last_download_at
+                     WHERE d.user_id = u.user_id
+                       AND d.deleted_at IS NULL) AS last_download_at
                 FROM users u
                 ORDER BY {order}
                 LIMIT ? OFFSET ?
@@ -367,7 +427,8 @@ class Database:
                 """
                 SELECT u.*,
                     (SELECT COUNT(*) FROM downloads d
-                     WHERE d.user_id = u.user_id) AS total_downloads,
+                     WHERE d.user_id = u.user_id
+                       AND d.deleted_at IS NULL) AS total_downloads,
                     (SELECT COUNT(*) FROM downloads d
                      WHERE d.user_id = u.user_id
                        AND d.created_at >= ? AND d.created_at < ?)

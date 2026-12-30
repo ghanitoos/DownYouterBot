@@ -39,8 +39,8 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-from db import Database
-from display import button_text, clean_title, list_item_text
+from db import Database, clamp_page
+from display import button_text, clean_title, display_name, list_item_text
 from config import Settings, load_settings
 from downloader import (
     AUDIO_BITRATES,
@@ -240,17 +240,31 @@ async def on_contact(message: Message) -> None:
 PAGE_SIZE = 10
 
 
-def _downloads_view(user_id: int, lang: str, page: int):
+def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
     rows, total = db.list_downloads(user_id, PAGE_SIZE, page * PAGE_SIZE)
     if total == 0:
-        return t(lang, "downloads_empty"), _main_keyboard(lang)
+        text = t(lang, "downloads_empty")
+        if notice:
+            text = f"{notice}\n\n{text}"
+        return text, _main_keyboard(lang)
+    page = clamp_page(total, page, PAGE_SIZE)
+    if not rows:  # page emptied by a deletion: reload the clamped page
+        rows, total = db.list_downloads(user_id, PAGE_SIZE,
+                                        page * PAGE_SIZE)
     buttons = []
     lines = [t(lang, "downloads_title"), ""]
+    if notice:
+        lines = [notice, ""] + lines
     for row in rows:
         lines.append(list_item_text(row, lang))
-        buttons.append([InlineKeyboardButton(
-            text=button_text(row, lang),
-            callback_data=f"hist_item|{row['id']}")])
+        buttons.append([
+            InlineKeyboardButton(
+                text=button_text(row, lang),
+                callback_data=f"hist_item|{row['id']}"),
+            InlineKeyboardButton(
+                text="🗑️",
+                callback_data=f"hist_del|{row['id']}|{page}"),
+        ])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(
@@ -260,7 +274,45 @@ def _downloads_view(user_id: int, lang: str, page: int):
             text=t(lang, "next_btn"), callback_data=f"hist|{page + 1}"))
     if nav:
         buttons.append(nav)
+    buttons.append([InlineKeyboardButton(
+        text=t(lang, "delete_all_btn"),
+        callback_data=f"hist_del_all|{page}")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _delete_confirm_view(row: dict, lang: str, page: int):
+    text = t(lang, "delete_confirm", title=display_name(row, lang))
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=t(lang, "delete_yes_btn"),
+            callback_data=f"hist_del_yes|{row['id']}|{page}")],
+        [InlineKeyboardButton(
+            text=t(lang, "delete_cancel_btn"),
+            callback_data=f"hist|{page}")],
+    ])
+    return text, keyboard
+
+
+def _delete_all_confirm_view(lang: str, page: int):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=t(lang, "delete_yes_btn"),
+            callback_data="hist_del_all_yes")],
+        [InlineKeyboardButton(
+            text=t(lang, "delete_cancel_btn"),
+            callback_data=f"hist|{page}")],
+    ])
+    return t(lang, "delete_all_confirm"), keyboard
+
+
+async def _edit_or_reply(query: CallbackQuery, text: str,
+                         keyboard: InlineKeyboardMarkup) -> None:
+    if query.message is None:
+        return
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest:
+        await query.message.reply(text, reply_markup=keyboard)
 
 
 @router.message(Command("downloads"))
@@ -297,6 +349,68 @@ async def on_downloads_page(query: CallbackQuery) -> None:
             await query.message.edit_text(text, reply_markup=keyboard)
         except TelegramBadRequest:
             await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("hist_del|"))
+async def on_download_delete(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        download_id, page = int(parts[1]), max(0, int(parts[2]))
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    row = db.get_download(download_id, query.from_user.id)  # own items only
+    if not row:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    await query.answer()
+    text, keyboard = _delete_confirm_view(row, lang, page)
+    await _edit_or_reply(query, text, keyboard)
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("hist_del_yes|"))
+async def on_download_delete_yes(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        download_id, page = int(parts[1]), max(0, int(parts[2]))
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    if not db.delete_download(download_id, query.from_user.id):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    await query.answer(t(lang, "deleted_done"))
+    _, total = db.list_downloads(query.from_user.id, 1, 0)
+    page = clamp_page(total, page, PAGE_SIZE)
+    text, keyboard = _downloads_view(query.from_user.id, lang, page,
+                                     notice=t(lang, "deleted_done"))
+    await _edit_or_reply(query, text, keyboard)
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("hist_del_all|"))
+async def on_downloads_delete_all(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    try:
+        page = max(0, int((query.data or "").split("|", 1)[1]))
+    except ValueError:
+        page = 0
+    await query.answer()
+    text, keyboard = _delete_all_confirm_view(lang, page)
+    await _edit_or_reply(query, text, keyboard)
+
+
+@router.callback_query(lambda c: c.data == "hist_del_all_yes")
+async def on_downloads_delete_all_yes(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    db.delete_all_downloads(query.from_user.id)
+    await query.answer(t(lang, "delete_all_done"))
+    text, keyboard = _downloads_view(query.from_user.id, lang, 0,
+                                     notice=t(lang, "delete_all_done"))
+    await _edit_or_reply(query, text, keyboard)
 
 
 @router.callback_query(lambda c: bool(c.data) and c.data.startswith("hist_item|"))
@@ -547,12 +661,18 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def _admin_user_downloads_view(user_id: int, page: int):
+def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
     stats = db.get_user_stats(user_id)
     rows, total = db.list_downloads(user_id, ADMIN_PAGE_SIZE,
                                     page * ADMIN_PAGE_SIZE)
+    page = clamp_page(total, page, ADMIN_PAGE_SIZE)
+    if total and not rows:  # page emptied by a deletion
+        rows, total = db.list_downloads(user_id, ADMIN_PAGE_SIZE,
+                                        page * ADMIN_PAGE_SIZE)
     header = _user_label(stats) if stats else f"کاربر {user_id}"
     lines = [f"👤 {header}"]
+    if notice:
+        lines += ["", notice]
     if stats:
         username = f"@{stats['username']}" if stats.get("username") else "—"
         phone = stats.get("phone") or "—"
@@ -565,9 +685,14 @@ def _admin_user_downloads_view(user_id: int, page: int):
         lines.append("هنوز دانلودی ندارد.")
     for row in rows:
         lines.append(list_item_text(row, "fa"))
-        buttons.append([InlineKeyboardButton(
-            text=f"▶️ {button_text(row, 'fa')}",
-            callback_data=f"adm_item|{row['id']}")])
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"▶️ {button_text(row, 'fa')}",
+                callback_data=f"adm_item|{row['id']}"),
+            InlineKeyboardButton(
+                text="🗑️",
+                callback_data=f"adm_del|{row['id']}|{user_id}|{page}"),
+        ])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(
@@ -623,6 +748,21 @@ def _admin_delete_confirm_view(target_id: int):
         [InlineKeyboardButton(text="✅ بله، حذف کن",
                               callback_data=f"adm_admin_del_yes|{target_id}")],
         [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
+    ])
+    return text, keyboard
+
+
+def _admin_download_delete_confirm_view(row: dict, user_id: int, page: int):
+    text = (f"🗑️ «{display_name(row, 'fa')}» از تاریخچه‌ی این کاربر "
+            "حذف شود؟\nفقط از لیست او حذف می‌شود؛ فایل در کانال کش و "
+            "برای بقیه در دسترس می‌ماند.")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="✅ بله، حذف کن",
+            callback_data=f"adm_del_yes|{row['id']}|{user_id}|{page}")],
+        [InlineKeyboardButton(
+            text="❌ انصراف",
+            callback_data=f"adm_user|{user_id}|{page}")],
     ])
     return text, keyboard
 
@@ -711,6 +851,31 @@ async def on_admin_callback(query: CallbackQuery) -> None:
         user_id = int(parts[1]) if parts[1].lstrip("-").isdigit() else 0
         page = int(parts[2]) if parts[2].isdigit() else 0
         await _admin_edit(query, _admin_user_downloads_view(user_id, max(0, page)))
+    elif action == "adm_del" and len(parts) == 4:
+        download_id = int(parts[1]) if parts[1].isdigit() else 0
+        user_id = int(parts[2]) if parts[2].lstrip("-").isdigit() else 0
+        page = int(parts[3]) if parts[3].isdigit() else 0
+        row = db.get_download_any(download_id)
+        if not row or row["user_id"] != user_id:
+            await _admin_edit(query, _admin_user_downloads_view(
+                user_id, max(0, page), notice="ℹ️ این آیتم دیگر وجود ندارد."))
+        else:
+            await _admin_edit(query, _admin_download_delete_confirm_view(
+                row, user_id, max(0, page)))
+    elif action == "adm_del_yes" and len(parts) == 4:
+        download_id = int(parts[1]) if parts[1].isdigit() else 0
+        user_id = int(parts[2]) if parts[2].lstrip("-").isdigit() else 0
+        page = int(parts[3]) if parts[3].isdigit() else 0
+        row = db.get_download_any(download_id)
+        if row and row["user_id"] == user_id and \
+                db.delete_download_any(download_id):
+            notice = "🗑️ آیتم از تاریخچه‌ی کاربر حذف شد."
+        else:
+            notice = "ℹ️ این آیتم دیگر وجود ندارد."
+        _, total = db.list_downloads(user_id, 1, 0)
+        page = clamp_page(total, max(0, page), ADMIN_PAGE_SIZE)
+        await _admin_edit(query, _admin_user_downloads_view(
+            user_id, page, notice=notice))
     elif action == "adm_item" and len(parts) == 2 and parts[1].isdigit():
         row = db.get_download_any(int(parts[1]))
         if not row or query.message is None:
