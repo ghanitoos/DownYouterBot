@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""DownYouterBot — modern Telegram video downloader.
+
+Supports YouTube, Instagram, Facebook and other sites yt-dlp can handle.
+User sends a link, sees title/duration and quality buttons, then watches a
+live progress message (download percent, size, speed, ETA, upload percent)
+that is edited in place. Files are cached and uploaded via a Telethon
+userbot to a randomly picked cache channel, then copied to the user with
+copy_message (no "forwarded from" header).
+
+BOT_TOKEN may be a real BotFather token or Muse's dynamic-credential
+surrogate (hsurr:...); requests then go through the environment HTTP(S)
+proxy, which substitutes the real token in the URL path.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import sys
+import time
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, Router
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.filters import Command
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from cache import Cache
+from config import Settings, load_settings
+from downloader import build_caption, download_video, extract_metadata
+from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
+from links import detect_source, extract_url, make_media_id
+from progress import format_bytes, format_duration, render_status
+from userbot import upload_to_channel
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("downyouter")
+
+QUALITIES = (144, 240, 360, 480, 720, 1080)
+QUALITY_LABELS = {
+    240: "240p",
+    360: "360p • SD",
+    480: "480p • SD+",
+    720: "720p • HD",
+    1080: "1080p • Full HD",
+}
+
+
+def _quality_label(lang: str, quality: int) -> str:
+    if quality == 144:
+        return t(lang, "quality_low")
+    if quality == 0:
+        return t(lang, "quality_best")
+    return QUALITY_LABELS.get(quality, f"{quality}p")
+
+settings: Settings = load_settings()
+cache = Cache(settings.data_dir)
+router = Router()
+
+# Pending link requests, persisted so quality buttons survive restarts.
+_PENDING_PATH = settings.data_dir / "pending.json"
+
+
+def _load_pending() -> dict:
+    try:
+        if _PENDING_PATH.exists():
+            return json.loads(_PENDING_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _save_pending(pending: dict) -> None:
+    try:
+        _PENDING_PATH.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        logger.exception("could not save pending requests")
+
+
+pending: dict = _load_pending()
+languages = LanguageStore(settings.data_dir)
+# Link sent before choosing a language; processed right after the choice.
+_awaiting_link: dict[int, str] = {}
+
+WELCOME_PHOTO = Path(__file__).resolve().parent / "assets" / "welcome.jpg"
+
+
+def _user_lang(user) -> str:
+    if user is None:
+        return "en"
+    return languages.resolve(user.id, getattr(user, "language_code", None))
+
+
+def _main_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
+        InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
+    ]])
+
+
+def _language_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"lang|{code}")]
+            for code, label in LANGUAGES.items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _send_welcome(message: Message, lang: str) -> None:
+    if WELCOME_PHOTO.exists():
+        await message.answer_photo(
+            FSInputFile(WELCOME_PHOTO), caption=t(lang, "welcome"),
+            reply_markup=_main_keyboard(lang),
+        )
+    else:
+        await message.reply(t(lang, "welcome"), reply_markup=_main_keyboard(lang))
+
+
+@router.message(Command("start"))
+async def start_cmd(message: Message) -> None:
+    user = message.from_user
+    chosen = languages.get(user.id) if user else None
+    if not chosen:
+        # First step: ask the language before anything else.
+        await message.reply(CHOOSE_LANGUAGE, reply_markup=_language_keyboard())
+        return
+    await _send_welcome(message, chosen)
+
+
+@router.message(Command("language"))
+async def language_cmd(message: Message) -> None:
+    await message.reply(CHOOSE_LANGUAGE, reply_markup=_language_keyboard())
+
+
+@router.callback_query(lambda c: c.data == "changelang")
+async def on_change_language(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message:
+        await query.message.reply(CHOOSE_LANGUAGE, reply_markup=_language_keyboard())
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("lang|"))
+async def on_language_choice(query: CallbackQuery) -> None:
+    lang = (query.data or "").split("|", 1)[1]
+    if lang not in LANGUAGES:
+        await query.answer()
+        return
+    languages.set(query.from_user.id, lang)
+    await query.answer(t(lang, "language_saved"))
+    if query.message is None:
+        return
+    try:
+        await query.message.delete()
+    except TelegramBadRequest:
+        pass
+    await _send_welcome(query.message, lang)
+    url = _awaiting_link.pop(query.from_user.id, None)
+    if url:
+        await _process_link(query.message, url, lang)
+
+
+@router.message(Command("help"))
+async def help_cmd(message: Message) -> None:
+    lang = _user_lang(message.from_user)
+    await message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+
+
+@router.callback_query(lambda c: c.data == "help")
+async def on_help(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message:
+        lang = _user_lang(query.from_user)
+        await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+
+
+OWNER_TELEGRAM_IDS = {647462399, 8172765210}  # SalmaN's accounts (@HugTheWorId, @Sackgasse)
+
+
+@router.message(lambda m: m.document is not None)
+async def receive_telethon_credentials(message: Message, bot: Bot) -> None:
+    """Owner-only: accept a text file with TELETHON_API_ID/HASH for userbot setup."""
+    if not message.from_user or message.from_user.id not in OWNER_TELEGRAM_IDS:
+        return
+    document = message.document
+    assert document is not None
+    name = (document.file_name or "").lower()
+    if not (name.endswith(".txt") or name.endswith(".env")):
+        await message.reply("فایل باید متنی (.txt) باشد.")
+        return
+    buffer = await bot.download(document)
+    text = buffer.read().decode("utf-8", errors="replace") if buffer else ""
+    values: dict[str, str] = {}
+    bare: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip().upper()] = value.strip().strip('"').strip("'")
+        else:
+            bare.append(line)
+    # A BotFather token file switches the downloader to that bot
+    # (e.g. @LoadingDownBot) on next restart.
+    token_match = re.search(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b", text)
+    if token_match and "token" in name:
+        token_path = settings.data_dir / "bot_token.txt"
+        token_path.write_text(token_match.group(0) + "\n")
+        token_path.chmod(0o600)
+        logger.info("Bot token received from owner and stored (value not logged)")
+        await message.reply("توکن ربات جدید دریافت و ذخیره شد ✅")
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+        return
+    api_id = values.get("TELETHON_API_ID") or values.get("API_ID")
+    api_hash = values.get("TELETHON_API_HASH") or values.get("API_HASH")
+    if (not api_id or not api_hash) and len(bare) >= 2:
+        api_id, api_hash = bare[0], bare[1]
+    if not api_id or not api_id.isdigit() or not api_hash or len(api_hash) < 16:
+        await message.reply(
+            "فایل خوانده شد ولی API ID و API Hash معتبر در آن پیدا نشد. "
+            "لطفاً فایل را با دو خط TELETHON_API_ID و TELETHON_API_HASH بفرستید."
+        )
+        return
+    env_path = settings.data_dir / "telethon.env"
+    env_path.write_text(f"TELETHON_API_ID={api_id}\nTELETHON_API_HASH={api_hash}\n")
+    env_path.chmod(0o600)
+    logger.info("Telethon API credentials received from owner and stored (values not logged)")
+    await message.reply("دریافت شد ✅ API ID و Hash در جای امن روی سرور ذخیره شد.")
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+
+def _available_qualities(info: dict | None) -> list[int]:
+    """Standard qualities actually present in the format list."""
+    if not info or not info.get("formats"):
+        return [0]
+    resolutions = set()
+    for fmt in info["formats"]:
+        width, height = fmt.get("width"), fmt.get("height")
+        if width and height:
+            resolutions.add(min(width, height))
+    if not resolutions:
+        return [0]
+    available = [q for q in QUALITIES if any(r >= q * 0.9 for r in resolutions)]
+    return available or [0]
+
+
+def _approx_size(info: dict | None, quality: int) -> int | None:
+    if not info or not quality:
+        return None
+    best = None
+    for fmt in info.get("formats") or []:
+        width, height = fmt.get("width"), fmt.get("height")
+        size = fmt.get("filesize") or fmt.get("filesize_approx")
+        if not (width and height and size):
+            continue
+        if abs(min(width, height) - quality) <= quality * 0.15:
+            if best is None or size > best:
+                best = size
+    return best
+
+
+def _quality_keyboard(media_id: str, qualities: list[int], info: dict | None, lang: str) -> InlineKeyboardMarkup:
+    buttons = []
+    for quality in qualities:
+        label = _quality_label(lang, quality)
+        size = _approx_size(info, quality)
+        if size:
+            label += f" • ~{format_bytes(size, lang)}"
+        buttons.append(InlineKeyboardButton(text=label, callback_data=f"dl|{media_id}|{quality}"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_quality_menu(message: Message, media_id: str, lang: str) -> None:
+    request = pending.get(media_id) or {}
+    info = request.get("info") or {}
+    title = info.get("title") or t(lang, "video")
+    lines = [f"🎬 {title}"]
+    meta = []
+    if info.get("duration"):
+        meta.append(t(lang, "duration_label", duration=format_duration(info["duration"])))
+    if info.get("uploader"):
+        meta.append(f"👤 {info['uploader']}")
+    meta.append(t(lang, "source_label",
+                  source=source_label(lang, request.get("source", "generic"))))
+    lines.append(" • ".join(meta))
+    lines.append("\n" + t(lang, "choose_quality"))
+    await message.reply(
+        "\n".join(lines),
+        reply_markup=_quality_keyboard(media_id, request.get("qualities") or [0], info, lang),
+    )
+
+
+@router.message()
+async def catch_link(message: Message) -> None:
+    url = extract_url(message.text)
+    user = message.from_user
+    if not url:
+        if message.text and not message.text.startswith("/"):
+            lang = _user_lang(user)
+            await message.reply(t(lang, "no_link"), reply_markup=_main_keyboard(lang))
+        return
+    if user and not languages.get(user.id):
+        # Language first; the link is processed right after the choice.
+        _awaiting_link[user.id] = url
+        await message.reply(CHOOSE_LANGUAGE, reply_markup=_language_keyboard())
+        return
+    await _process_link(message, url, _user_lang(user))
+
+
+async def _process_link(message: Message, url: str, lang: str) -> None:
+    source = detect_source(url)
+    media_id = make_media_id(url, source)
+    status = await message.reply(
+        t(lang, "fetching_info", source=source_label(lang, source)))
+    info = await extract_metadata(settings, url)
+    if info is None:
+        await _edit_safe(status, _friendly_error(source, "metadata", lang))
+        return
+    slim_info = {
+        key: info.get(key)
+        for key in ("title", "duration", "uploader", "description")
+    }
+    slim_info["formats"] = [
+        {k: f.get(k) for k in ("width", "height", "filesize", "filesize_approx")}
+        for f in (info.get("formats") or [])
+    ]
+    pending[media_id] = {
+        "url": url,
+        "source": source,
+        "info": slim_info,
+        "qualities": _available_qualities(info),
+    }
+    _save_pending(pending)
+    try:
+        await status.delete()
+    except TelegramBadRequest:
+        pass
+    await _show_quality_menu(message, media_id, lang)
+
+
+def _friendly_error(source: str, text: str, lang: str) -> str:
+    lowered = text.lower()
+    if "drm protected" in lowered:
+        return t(lang, "error_drm")
+    if "sign in" in lowered or "login" in lowered or "cookies" in lowered or "private" in lowered:
+        if source in ("instagram", "facebook"):
+            return t(lang, "error_login", source=source_label(lang, source))
+        return t(lang, "error_rejected")
+    if "unsupported url" in lowered or "no video" in lowered or "metadata" in lowered:
+        return t(lang, "error_not_found")
+    if "403" in lowered or "forbidden" in lowered:
+        return t(lang, "error_forbidden")
+    if "too large" in lowered or "max_filesize" in lowered or "file is larger" in lowered:
+        return t(lang, "error_too_large")
+    if "timed out" in lowered or "timeout" in lowered or "network" in lowered:
+        return t(lang, "error_network")
+    return t(lang, "error_generic")
+
+
+class ProgressReporter:
+    """Edits one status message with stage + progress, throttled."""
+
+    def __init__(self, message: Message, title: str, lang: str = "en"):
+        self.message = message
+        self.title = title
+        self.lang = lang
+        self.loop = asyncio.get_running_loop()
+        self._last_edit = 0.0
+        self._last_percent: float | None = None
+        self._last_text = ""
+
+    async def update(self, stage: str, percent=None, downloaded=None,
+                     total=None, speed=None, eta=None, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force:
+            if now - self._last_edit < 2.0:
+                if percent is None or self._last_percent is None:
+                    return
+                if abs(percent - self._last_percent) < 5:
+                    return
+        text = render_status(self.title, stage, percent, downloaded, total, speed, eta, lang=self.lang)
+        if text == self._last_text:
+            return
+        self._last_text = text
+        self._last_edit = now
+        self._last_percent = percent
+        await _edit_safe(self.message, text)
+
+    def from_thread(self, payload: dict) -> None:
+        """yt-dlp progress hook runs in a worker thread."""
+        asyncio.run_coroutine_threadsafe(
+            self.update(
+                payload.get("stage", "download"),
+                percent=payload.get("percent"),
+                downloaded=payload.get("downloaded"),
+                total=payload.get("total"),
+                speed=payload.get("speed"),
+                eta=payload.get("eta"),
+            ),
+            self.loop,
+        )
+
+    async def upload_progress(self, current: int, total: int) -> None:
+        percent = (current / total * 100) if total else None
+        await self.update("upload", percent=percent, downloaded=current, total=total)
+
+
+async def _edit_safe(message: Message, text: str) -> None:
+    try:
+        await message.edit_text(text)
+    except TelegramRetryAfter:
+        pass  # flood limit: skip this update, the next one will land
+    except TelegramBadRequest:
+        pass  # not modified / message gone
+
+
+def _file_id_of(message) -> str | None:
+    # copy_message returns a MessageId, which carries no file_id.
+    video = getattr(message, "video", None)
+    if video:
+        return video.file_id
+    document = getattr(message, "document", None)
+    if document:
+        return document.file_id
+    return None
+
+
+async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None) -> bool:
+    file_id = entry.get("file_id")
+    if not file_id:
+        return False
+    try:
+        await bot.send_video(chat_id=user_id, video=file_id, caption=caption)
+        return True
+    except TelegramBadRequest:
+        try:
+            await bot.send_document(chat_id=user_id, document=file_id, caption=caption)
+            return True
+        except TelegramBadRequest:
+            return False
+
+
+async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int,
+                   path: Path, caption: str, reporter: ProgressReporter) -> None:
+    """Send the downloaded file to the user, via channel+userbot if configured."""
+    if settings.userbot_configured:
+        try:
+            await reporter.update("upload", percent=0, force=True)
+            channel_id, channel_msg_id = await upload_to_channel(
+                settings, path, caption, progress_cb=reporter.upload_progress
+            )
+        except Exception:
+            if path.stat().st_size > 49_000_000:
+                raise
+            logger.exception("userbot channel upload failed; sending directly")
+        else:
+            await reporter.update("send", percent=100, force=True)
+            # copyMessage sends a fresh copy without the
+            # "Forwarded from ..." header.
+            copied = await bot.copy_message(
+                chat_id=user_id, from_chat_id=channel_id, message_id=channel_msg_id
+            )
+            cache.store(media_id, quality, file_id=_file_id_of(copied),
+                        channel_msg_id=channel_msg_id, channel_id=channel_id,
+                        caption=caption, path=str(path))
+            return
+    if path.stat().st_size > settings.max_filesize:
+        raise RuntimeError("file is larger than direct-send limit (too large)")
+    await reporter.update("send", force=True)
+    try:
+        sent = await bot.send_video(
+            chat_id=user_id, video=FSInputFile(path), caption=caption, supports_streaming=True
+        )
+    except TelegramBadRequest:
+        sent = await bot.send_document(chat_id=user_id, document=FSInputFile(path), caption=caption)
+    cache.store(media_id, quality, file_id=_file_id_of(sent), caption=caption, path=str(path))
+
+
+async def _finish(bot: Bot, user_id: int, media_id: str, quality: int,
+                  status: Message, lang: str) -> None:
+    cache.log_download(user_id, media_id, quality)
+    try:
+        await status.delete()
+    except TelegramBadRequest:
+        pass
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=t(lang, "again_btn"), callback_data=f"again|{media_id}"),
+    ]])
+    await bot.send_message(user_id, t(lang, "done"), reply_markup=keyboard)
+
+
+async def _background_download(bot: Bot, user_id: int, media_id: str, quality: int,
+                               status: Message, lang: str) -> None:
+    request = pending.get(media_id) or {}
+    url = request.get("url") or f"https://www.youtube.com/watch?v={media_id}"
+    source = request.get("source") or detect_source(url)
+    title = (request.get("info") or {}).get("title") or t(lang, "video")
+    reporter = ProgressReporter(status, title, lang)
+    try:
+        entry = cache.get(media_id, quality) or {}
+        caption = entry.get("caption")
+        if entry.get("file_id") and await _send_cached(bot, user_id, entry, caption):
+            await _finish(bot, user_id, media_id, quality, status, lang)
+            return
+        if entry.get("channel_msg_id"):
+            channel_id = entry.get("channel_id") or settings.down_channel
+            if isinstance(channel_id, str) and channel_id.lstrip("-").isdigit():
+                channel_id = int(channel_id)
+            try:
+                await bot.copy_message(
+                    chat_id=user_id, from_chat_id=channel_id,
+                    message_id=int(entry["channel_msg_id"]),
+                )
+                await _finish(bot, user_id, media_id, quality, status, lang)
+                return
+            except TelegramBadRequest:
+                pass
+
+        await reporter.update("info", force=True)
+        cached_path = settings.cache_dir / f"{media_id}_{quality}.mp4"
+        if cached_path.exists() and cached_path.stat().st_size > 0:
+            path = cached_path
+            await reporter.update("prepare", percent=100, force=True)
+        else:
+            await reporter.update("download", percent=0, force=True)
+            path = await download_video(
+                settings, url, media_id, quality, progress_cb=reporter.from_thread
+            )
+            await reporter.update("prepare", percent=100, force=True)
+
+        if not caption:
+            info = request.get("info")
+            if not info or not info.get("title"):
+                info = await extract_metadata(settings, url)
+            caption = build_caption(info, url, quality)
+        cache.store(media_id, quality, caption=caption, path=str(path))
+
+        await _deliver(bot, user_id, media_id, quality, path, caption, reporter)
+        await _finish(bot, user_id, media_id, quality, status, lang)
+    except Exception as exc:  # noqa: BLE001 - report to user, log details
+        logger.exception("download failed for %s@%s", media_id, quality)
+        await _edit_safe(status, _friendly_error(source, str(exc), lang))
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("again|"))
+async def on_again(query: CallbackQuery) -> None:
+    media_id = (query.data or "").split("|", 1)[1]
+    await query.answer()
+    lang = _user_lang(query.from_user)
+    if media_id not in pending:
+        if query.message:
+            await query.message.reply(t(lang, "resend_link"))
+        return
+    if query.message:
+        await _show_quality_menu(query.message, media_id, lang)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("dl|"))
+async def on_quality_choice(query: CallbackQuery) -> None:
+    try:
+        _, media_id, quality_raw = (query.data or "").split("|", 2)
+        quality = int(quality_raw)
+    except (ValueError, AttributeError):
+        await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
+        return
+    await query.answer()
+    if query.message is None:
+        return
+    lang = _user_lang(query.from_user)
+    title = ((pending.get(media_id) or {}).get("info") or {}).get("title") or t(lang, "video")
+    status = await query.message.reply(render_status(title, "info", lang=lang))
+    asyncio.create_task(
+        _background_download(query.bot, query.from_user.id, media_id, quality, status, lang)
+    )
+
+
+class SurrogateBot(Bot):
+    """Bot whose token is a Muse dynamic-credential surrogate.
+
+    aiogram derives Bot.id by parsing the token, which fails for a
+    surrogate, so the real id (learned from get_me) is stored and
+    returned instead.
+    """
+
+    _real_id: int | None = None
+
+    @property
+    def id(self) -> int:  # type: ignore[override]
+        if self._real_id is not None:
+            return self._real_id
+        return super().id
+
+
+def build_bot(settings_: Settings) -> Bot:
+    """Create the Bot without connecting. Handles surrogate tokens."""
+    if not settings_.bot_token:
+        raise RuntimeError("BOT_TOKEN is not set")
+    session = AiohttpSession(proxy=settings_.proxy_url) if settings_.proxy_url else AiohttpSession()
+    try:
+        return Bot(token=settings_.bot_token, session=session)
+    except Exception:
+        # Muse dynamic-credential surrogate (hsurr:...) is not in BotFather
+        # token format, so aiogram's format validation rejects it. Build with
+        # a syntactically valid placeholder, then swap in the surrogate; the
+        # egress proxy substitutes the real token in the URL path.
+        bot = SurrogateBot(token="123456789:AAEplaceholderplaceholderplaceholder12", session=session)
+        # Bot.token is a read-only property over the name-mangled __token.
+        bot._Bot__token = settings_.bot_token  # noqa: SLF001
+        return bot
+
+
+def build_dispatcher() -> Dispatcher:
+    dp = Dispatcher()
+    dp.include_router(router)
+    return dp
+
+
+async def main() -> None:
+    bot = build_bot(settings)
+    me = await bot.get_me()
+    if isinstance(bot, SurrogateBot):
+        bot._real_id = me.id
+    logger.info("Bot running: @%s (userbot configured: %s)", me.username, settings.userbot_configured)
+    await build_dispatcher().start_polling(bot)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Stopped")
+        sys.exit(0)

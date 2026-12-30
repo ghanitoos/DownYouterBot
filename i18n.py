@@ -1,0 +1,399 @@
+"""Internationalization for LoadingDown bot.
+
+Five languages: German, English, Persian, Russian, Arabic.
+The user's choice is persisted in data/languages.json so it survives
+restarts. Users who have not chosen yet get a guess from their Telegram
+language_code (if it is one of the five), otherwise English.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+logger = logging.getLogger("downyouter.i18n")
+
+# Order shown in the language picker.
+LANGUAGES: dict[str, str] = {
+    "de": "🇩🇪 Deutsch",
+    "en": "🇬🇧 English",
+    "fa": "🇮🇷 فارسی",
+    "ru": "🇷🇺 Русский",
+    "ar": "🇸🇦 العربية",
+}
+
+DEFAULT_LANGUAGE = "en"
+
+# Shown before the user has chosen; intentionally multilingual.
+CHOOSE_LANGUAGE = (
+    "🌐 Bitte wähle deine Sprache\n"
+    "🌐 Choose your language\n"
+    "🌐 زبان را انتخاب کن\n"
+    "🌐 Выберите язык\n"
+    "🌐 اختر لغتك"
+)
+
+TRANSLATIONS: dict[str, dict[str, str]] = {
+    "de": {
+        "welcome": (
+            "⬇️ Willkommen bei LoadingDown! 👋\n"
+            "Schick mir einfach einen Video-Link, und ich lade es herunter:\n"
+            "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Web\n"
+            "Wähle die Qualität, verfolge den Fortschritt live und spiele das "
+            "Video direkt in Telegram ab. 🎬"
+        ),
+        "help": (
+            "📖 Hilfe\n\n"
+            "1. Schicke den Link zum Video.\n"
+            "2. Wähle die gewünschte Qualität über die Schaltflächen.\n"
+            "3. Verfolge Download- und Upload-Fortschritt in derselben Nachricht.\n\n"
+            "Hinweise:\n"
+            "• Private Videos oder Videos mit Anmeldung können nicht heruntergeladen werden.\n"
+            "• Falls ein Download fehlschlägt, versuche es kurz darauf erneut oder wähle eine andere Qualität.\n"
+            "• Mit /language kannst du die Sprache ändern.\n"
+            "• Mit /start geht es von vorne los."
+        ),
+        "help_btn": "📖 Hilfe",
+        "change_language_btn": "🌐 Sprache ändern",
+        "language_saved": "✅ Sprache gespeichert: Deutsch",
+        "no_link": "Ich habe keinen Link gefunden 🙂 Schicke mir den Link zu einem Video, z. B. von YouTube, Instagram oder Facebook.",
+        "fetching_info": "🔎 Informationen werden von {source} geladen…",
+        "video": "Video",
+        "duration_label": "⏱ Dauer: {duration}",
+        "source_label": "🌐 Quelle: {source}",
+        "source_youtube": "YouTube",
+        "source_instagram": "Instagram",
+        "source_facebook": "Facebook",
+        "source_generic": "Internet",
+        "choose_quality": "Wähle die gewünschte Qualität:",
+        "quality_low": "144p • klein",
+        "quality_best": "⭐ Beste Qualität",
+        "error_drm": "😕 Dieses Video wurde bei diesem Versuch mit DRM-Schutz zurückgegeben und konnte nicht heruntergeladen werden.\nVersuche es in einem Moment erneut; falls es wieder nicht klappt, wähle eine andere Qualität.",
+        "error_login": "🔒 {source} verlangt für diesen Link eine Anmeldung, oder das Video ist privat.\nOhne Anmeldung können nur öffentliche Videos heruntergeladen werden. Versuche einen anderen Link.",
+        "error_rejected": "😕 Die Quelle hat die Anfrage vorübergehend abgelehnt. Versuche es in einem Moment erneut.",
+        "error_not_found": "😕 In diesem Link wurde kein Video gefunden, oder die Seite wird nicht unterstützt.\nStelle sicher, dass es ein direkter, öffentlicher Video-Link ist, und schicke ihn erneut.",
+        "error_forbidden": "😕 Der Zugriff auf dieses Video wurde von der Quelle abgelehnt. Versuche es später oder mit einer anderen Qualität.",
+        "error_too_large": "😕 Dieses Video ist größer als erlaubt. Wähle eine niedrigere Qualität.",
+        "error_network": "🌐 Die Verbindung zur Quelle ist abgebrochen. Versuche es in einem Moment erneut.",
+        "error_generic": "😕 Der Download ist fehlgeschlagen. Versuche es in einem Moment erneut oder wähle eine andere Qualität.",
+        "done": "✅ Fertig! Dein Video ist bereit.",
+        "again_btn": "🔁 Andere Qualität herunterladen",
+        "resend_link": "Schicke den Link erneut, dann zeige ich die Qualitäten 🙂",
+        "invalid_request": "Ungültige Anfrage.",
+        "processing": "🎬 Wird verarbeitet",
+        "stage_info": "Informationen",
+        "stage_download": "Download",
+        "stage_prepare": "Vorbereitung",
+        "stage_upload": "Upload",
+        "stage_send": "Senden",
+        "of": "{done} von {total}",
+        "speed_label": "Geschwindigkeit: {speed}",
+        "eta_label": "Restzeit: {eta}",
+        "eta_seconds": "{s} Sekunden",
+        "eta_minutes_seconds": "{m} Minuten und {s} Sekunden",
+        "eta_hours_minutes": "{h} Stunden und {m} Minuten",
+        "unknown_size": "unbekannt",
+    },
+    "en": {
+        "welcome": (
+            "⬇️ Welcome to LoadingDown! 👋\n"
+            "Just send a video link and I'll download it:\n"
+            "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Web\n"
+            "Pick a quality, watch live progress, and play the video right in Telegram. 🎬"
+        ),
+        "help": (
+            "📖 Help\n\n"
+            "1. Send the video link.\n"
+            "2. Choose the quality you want from the buttons.\n"
+            "3. Watch download and upload progress in the same message.\n\n"
+            "Notes:\n"
+            "• Private videos or videos that require sign-in can't be downloaded.\n"
+            "• If a download fails, try again in a moment or pick another quality.\n"
+            "• Use /language to change the language.\n"
+            "• Use /start to start over."
+        ),
+        "help_btn": "📖 Help",
+        "change_language_btn": "🌐 Change language",
+        "language_saved": "✅ Language saved: English",
+        "no_link": "I couldn't find a link 🙂 Send me a video link, e.g. from YouTube, Instagram or Facebook.",
+        "fetching_info": "🔎 Fetching info from {source}…",
+        "video": "Video",
+        "duration_label": "⏱ Duration: {duration}",
+        "source_label": "🌐 Source: {source}",
+        "source_youtube": "YouTube",
+        "source_instagram": "Instagram",
+        "source_facebook": "Facebook",
+        "source_generic": "the web",
+        "choose_quality": "Choose the quality you want:",
+        "quality_low": "144p • small",
+        "quality_best": "⭐ Best quality",
+        "error_drm": "😕 This video came back DRM-protected on this attempt and couldn't be downloaded.\nTry again in a moment; if it still fails, pick another quality.",
+        "error_login": "🔒 {source} requires sign-in for this link, or the video is private.\nOnly public videos can be downloaded without sign-in. Try another link.",
+        "error_rejected": "😕 The source temporarily rejected the request. Try again in a moment.",
+        "error_not_found": "😕 No video was found at this link, or the site isn't supported.\nMake sure it's a direct, public video link and send it again.",
+        "error_forbidden": "😕 Access to this video was denied by the source. Try again later or with another quality.",
+        "error_too_large": "😕 This video is larger than the allowed limit. Choose a lower quality.",
+        "error_network": "🌐 The connection to the source was lost. Try again in a moment.",
+        "error_generic": "😕 The download failed. Try again in a moment or pick another quality.",
+        "done": "✅ Done! Your video is ready.",
+        "again_btn": "🔁 Download another quality",
+        "resend_link": "Send the link again and I'll show the qualities 🙂",
+        "invalid_request": "Invalid request.",
+        "processing": "🎬 Processing",
+        "stage_info": "Info",
+        "stage_download": "Download",
+        "stage_prepare": "Preparing",
+        "stage_upload": "Upload",
+        "stage_send": "Sending",
+        "of": "{done} of {total}",
+        "speed_label": "Speed: {speed}",
+        "eta_label": "Time left: {eta}",
+        "eta_seconds": "{s} seconds",
+        "eta_minutes_seconds": "{m} minutes and {s} seconds",
+        "eta_hours_minutes": "{h} hours and {m} minutes",
+        "unknown_size": "unknown",
+    },
+    "fa": {
+        "welcome": (
+            "⬇️ به لودینگ‌داون خوش آمدی! 👋\n"
+            "فقط لینک ویدیو را بفرست تا دانلودش کنم:\n"
+            "▶️ یوتیوب  📸 اینستاگرام  📘 فیس‌بوک  🌐 وب\n"
+            "کیفیت را انتخاب می‌کنی، پیشرفت دانلود را زنده می‌بینی و ویدیو مستقیم قابل پخش است. 🎬"
+        ),
+        "help": (
+            "📖 راهنما\n\n"
+            "۱. لینک ویدیو را بفرست.\n"
+            "۲. از دکمه‌ها کیفیت موردنظرت را انتخاب کن.\n"
+            "۳. پیشرفت دانلود و آپلود را در همان پیام ببین.\n\n"
+            "نکته‌ها:\n"
+            "• ویدیوهای خصوصی یا نیازمند ورود به حساب، قابل دانلود نیستند.\n"
+            "• اگر دانلود خطا داد، چند لحظه بعد دوباره تلاش کن یا کیفیت دیگری را امتحان کن.\n"
+            "• برای تغییر زبان /language را بزن.\n"
+            "• برای شروع دوباره /start را بزن."
+        ),
+        "help_btn": "📖 راهنما",
+        "change_language_btn": "🌐 تغییر زبان",
+        "language_saved": "✅ زبان ذخیره شد: فارسی",
+        "no_link": "لینکی پیدا نکردم 🙂 لینک ویدیو را بفرست؛ مثلاً از یوتیوب، اینستاگرام یا فیس‌بوک.",
+        "fetching_info": "🔎 در حال دریافت اطلاعات از {source}…",
+        "video": "ویدیو",
+        "duration_label": "⏱ مدت: {duration}",
+        "source_label": "🌐 منبع: {source}",
+        "source_youtube": "یوتیوب",
+        "source_instagram": "اینستاگرام",
+        "source_facebook": "فیس‌بوک",
+        "source_generic": "اینترنت",
+        "choose_quality": "کیفیت موردنظرت را انتخاب کن:",
+        "quality_low": "144p • کم‌حجم",
+        "quality_best": "⭐ بهترین کیفیت",
+        "error_drm": "😕 این ویدیو در این تلاش با قفل DRM برگشت و دانلود نشد.\nچند لحظه بعد دوباره تلاش کن؛ اگر باز هم نشد، کیفیت دیگری را امتحان کن.",
+        "error_login": "🔒 {source} برای این لینک ورود به حساب می‌خواهد یا ویدیو خصوصی است.\nفقط ویدیوهای عمومی بدون لاگین قابل دانلودند. لینک دیگری را امتحان کن.",
+        "error_rejected": "😕 منبع موقتاً درخواست را رد کرد. چند لحظه بعد دوباره تلاش کن.",
+        "error_not_found": "😕 در این لینک ویدیویی پیدا نشد یا سایتش پشتیبانی نمی‌شود.\nمطمئن شو لینک مستقیم ویدیو و عمومی است، بعد دوباره بفرست.",
+        "error_forbidden": "😕 دسترسی به این ویدیو از سمت منبع رد شد. چند لحظه بعد یا با کیفیت دیگر تلاش کن.",
+        "error_too_large": "😕 حجم این ویدیو از سقف مجاز بیشتر است. کیفیت پایین‌تری را انتخاب کن.",
+        "error_network": "🌐 اتصال به منبع قطع شد. چند لحظه بعد دوباره تلاش کن.",
+        "error_generic": "😕 دانلود انجام نشد. چند لحظه بعد دوباره تلاش کن یا کیفیت دیگری را امتحان کن.",
+        "done": "✅ انجام شد! ویدیو آماده است.",
+        "again_btn": "🔁 دانلود کیفیت دیگر",
+        "resend_link": "لینک را دوباره بفرست تا کیفیت‌ها را نشان بدهم 🙂",
+        "invalid_request": "درخواست نامعتبر است.",
+        "processing": "🎬 در حال پردازش",
+        "stage_info": "دریافت اطلاعات",
+        "stage_download": "دانلود",
+        "stage_prepare": "آماده‌سازی",
+        "stage_upload": "آپلود",
+        "stage_send": "ارسال",
+        "of": "{done} از {total}",
+        "speed_label": "سرعت: {speed}",
+        "eta_label": "زمان باقی‌مانده: {eta}",
+        "eta_seconds": "{s} ثانیه",
+        "eta_minutes_seconds": "{m} دقیقه و {s} ثانیه",
+        "eta_hours_minutes": "{h} ساعت و {m} دقیقه",
+        "unknown_size": "نامشخص",
+    },
+    "ru": {
+        "welcome": (
+            "⬇️ Добро пожаловать в LoadingDown! 👋\n"
+            "Просто пришлите ссылку на видео, и я его скачаю:\n"
+            "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Веб\n"
+            "Выберите качество, следите за прогрессом в реальном времени и "
+            "смотрите видео прямо в Telegram. 🎬"
+        ),
+        "help": (
+            "📖 Справка\n\n"
+            "1. Пришлите ссылку на видео.\n"
+            "2. Выберите нужное качество кнопками.\n"
+            "3. Следите за прогрессом скачивания и загрузки в том же сообщении.\n\n"
+            "Примечания:\n"
+            "• Приватные видео и видео, требующие входа в аккаунт, скачать нельзя.\n"
+            "• Если скачивание не удалось, попробуйте ещё раз через минуту или выберите другое качество.\n"
+            "• Команда /language меняет язык.\n"
+            "• Команда /start начинает заново."
+        ),
+        "help_btn": "📖 Справка",
+        "change_language_btn": "🌐 Сменить язык",
+        "language_saved": "✅ Язык сохранён: Русский",
+        "no_link": "Ссылку не нашёл 🙂 Пришлите ссылку на видео, например с YouTube, Instagram или Facebook.",
+        "fetching_info": "🔎 Получаю информацию с {source}…",
+        "video": "Видео",
+        "duration_label": "⏱ Длительность: {duration}",
+        "source_label": "🌐 Источник: {source}",
+        "source_youtube": "YouTube",
+        "source_instagram": "Instagram",
+        "source_facebook": "Facebook",
+        "source_generic": "интернет",
+        "choose_quality": "Выберите нужное качество:",
+        "quality_low": "144p • лёгкое",
+        "quality_best": "⭐ Лучшее качество",
+        "error_drm": "😕 В этой попытке видео вернулось с защитой DRM и не скачалось.\nПопробуйте ещё раз через минуту; если снова не получится, выберите другое качество.",
+        "error_login": "🔒 {source} требует вход в аккаунт для этой ссылки, или видео приватное.\nБез входа можно скачивать только публичные видео. Попробуйте другую ссылку.",
+        "error_rejected": "😕 Источник временно отклонил запрос. Попробуйте ещё раз через минуту.",
+        "error_not_found": "😕 По этой ссылке видео не найдено, или сайт не поддерживается.\nУбедитесь, что это прямая публичная ссылка на видео, и пришлите её снова.",
+        "error_forbidden": "😕 Источник запретил доступ к этому видео. Попробуйте позже или с другим качеством.",
+        "error_too_large": "😕 Это видео больше допустимого размера. Выберите качество ниже.",
+        "error_network": "🌐 Соединение с источником прервалось. Попробуйте ещё раз через минуту.",
+        "error_generic": "😕 Скачивание не удалось. Попробуйте ещё раз через минуту или выберите другое качество.",
+        "done": "✅ Готово! Ваше видео готово.",
+        "again_btn": "🔁 Скачать другое качество",
+        "resend_link": "Пришлите ссылку ещё раз, и я покажу варианты качества 🙂",
+        "invalid_request": "Недопустимый запрос.",
+        "processing": "🎬 Обработка",
+        "stage_info": "Информация",
+        "stage_download": "Скачивание",
+        "stage_prepare": "Подготовка",
+        "stage_upload": "Загрузка",
+        "stage_send": "Отправка",
+        "of": "{done} из {total}",
+        "speed_label": "Скорость: {speed}",
+        "eta_label": "Осталось: {eta}",
+        "eta_seconds": "{s} секунд",
+        "eta_minutes_seconds": "{m} минут и {s} секунд",
+        "eta_hours_minutes": "{h} часов и {m} минут",
+        "unknown_size": "неизвестно",
+    },
+    "ar": {
+        "welcome": (
+            "⬇️ مرحبًا بك في LoadingDown! 👋\n"
+            "فقط أرسل رابط الفيديو وسأقوم بتنزيله:\n"
+            "▶️ يوتيوب  📸 إنستغرام  📘 فيسبوك  🌐 الويب\n"
+            "اختر الجودة، وتابع التقدم مباشرة، وشاهد الفيديو داخل تيليجرام. 🎬"
+        ),
+        "help": (
+            "📖 المساعدة\n\n"
+            "١. أرسل رابط الفيديو.\n"
+            "٢. اختر الجودة التي تريدها من الأزرار.\n"
+            "٣. تابع تقدم التنزيل والرفع في نفس الرسالة.\n\n"
+            "ملاحظات:\n"
+            "• لا يمكن تنزيل الفيديوهات الخاصة أو التي تتطلب تسجيل الدخول.\n"
+            "• إذا فشل التنزيل، حاول مرة أخرى بعد لحظات أو اختر جودة أخرى.\n"
+            "• استخدم /language لتغيير اللغة.\n"
+            "• استخدم /start للبدء من جديد."
+        ),
+        "help_btn": "📖 المساعدة",
+        "change_language_btn": "🌐 تغيير اللغة",
+        "language_saved": "✅ تم حفظ اللغة: العربية",
+        "no_link": "لم أجد رابطًا 🙂 أرسل رابط فيديو، مثلًا من يوتيوب أو إنستغرام أو فيسبوك.",
+        "fetching_info": "🔎 جارٍ جلب المعلومات من {source}…",
+        "video": "فيديو",
+        "duration_label": "⏱ المدة: {duration}",
+        "source_label": "🌐 المصدر: {source}",
+        "source_youtube": "يوتيوب",
+        "source_instagram": "إنستغرام",
+        "source_facebook": "فيسبوك",
+        "source_generic": "الإنترنت",
+        "choose_quality": "اختر الجودة التي تريدها:",
+        "quality_low": "144p • حجم صغير",
+        "quality_best": "⭐ أفضل جودة",
+        "error_drm": "😕 عاد هذا الفيديو في هذه المحاولة محميًا بـ DRM ولم يتم تنزيله.\nحاول مرة أخرى بعد لحظات؛ وإذا لم ينجح، اختر جودة أخرى.",
+        "error_login": "🔒 يطلب {source} تسجيل الدخول لهذا الرابط، أو أن الفيديو خاص.\nبدون تسجيل دخول يمكن تنزيل الفيديوهات العامة فقط. جرّب رابطًا آخر.",
+        "error_rejected": "😕 رفض المصدر الطلب مؤقتًا. حاول مرة أخرى بعد لحظات.",
+        "error_not_found": "😕 لم يتم العثور على فيديو في هذا الرابط، أو أن الموقع غير مدعوم.\nتأكد أن الرابط مباشر وعام، ثم أرسله مرة أخرى.",
+        "error_forbidden": "😕 رفض المصدر الوصول إلى هذا الفيديو. حاول لاحقًا أو بجودة أخرى.",
+        "error_too_large": "😕 حجم هذا الفيديو أكبر من الحد المسموح. اختر جودة أقل.",
+        "error_network": "🌐 انقطع الاتصال بالمصدر. حاول مرة أخرى بعد لحظات.",
+        "error_generic": "😕 فشل التنزيل. حاول مرة أخرى بعد لحظات أو اختر جودة أخرى.",
+        "done": "✅ تم! الفيديو جاهز.",
+        "again_btn": "🔁 تنزيل جودة أخرى",
+        "resend_link": "أرسل الرابط مرة أخرى وسأعرض الجودات 🙂",
+        "invalid_request": "طلب غير صالح.",
+        "processing": "🎬 جارٍ المعالجة",
+        "stage_info": "جلب المعلومات",
+        "stage_download": "التنزيل",
+        "stage_prepare": "التجهيز",
+        "stage_upload": "الرفع",
+        "stage_send": "الإرسال",
+        "of": "{done} من {total}",
+        "speed_label": "السرعة: {speed}",
+        "eta_label": "الوقت المتبقي: {eta}",
+        "eta_seconds": "{s} ثانية",
+        "eta_minutes_seconds": "{m} دقيقة و{s} ثانية",
+        "eta_hours_minutes": "{h} ساعة و{m} دقيقة",
+        "unknown_size": "غير معروف",
+    },
+}
+
+
+def t(lang: str, key: str, **kwargs) -> str:
+    """Translate key into lang, falling back to English, then the key."""
+    text = TRANSLATIONS.get(lang, {}).get(key)
+    if text is None:
+        text = TRANSLATIONS[DEFAULT_LANGUAGE].get(key, key)
+    if kwargs:
+        try:
+            return text.format(**kwargs)
+        except (KeyError, IndexError):
+            return text
+    return text
+
+
+def source_label(lang: str, source: str) -> str:
+    return t(lang, f"source_{source}" if f"source_{source}" in TRANSLATIONS[DEFAULT_LANGUAGE]
+             else "source_generic")
+
+
+def guess_language(language_code: str | None) -> str:
+    """Guess from Telegram language_code; English if not one of the five."""
+    if language_code:
+        code = language_code.lower().replace("_", "-").split("-")[0]
+        if code in LANGUAGES:
+            return code
+    return DEFAULT_LANGUAGE
+
+
+class LanguageStore:
+    """Per-user language choice persisted to data/languages.json."""
+
+    def __init__(self, data_dir: Path):
+        self.path = data_dir / "languages.json"
+        self._choices: dict[str, str] = {}
+        try:
+            if self.path.exists():
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._choices = {
+                        str(uid): lang for uid, lang in loaded.items()
+                        if lang in LANGUAGES
+                    }
+        except Exception:
+            logger.exception("could not load languages.json")
+
+    def get(self, user_id: int) -> str | None:
+        """Chosen language, or None if the user has not chosen yet."""
+        return self._choices.get(str(user_id))
+
+    def set(self, user_id: int, lang: str) -> None:
+        if lang not in LANGUAGES:
+            return
+        self._choices[str(user_id)] = lang
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps(self._choices, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            logger.exception("could not save languages.json")
+
+    def resolve(self, user_id: int, language_code: str | None = None) -> str:
+        """Chosen language, else a guess from Telegram, else English."""
+        return self.get(user_id) or guess_language(language_code)

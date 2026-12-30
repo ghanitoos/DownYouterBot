@@ -1,72 +1,55 @@
-# DownYouterBot
+# LoadingDown / DownYouterBot
 
-این پرونده شامل راهنمایی‌های سریع به زبان انگلیسی و فارسی است. این ریپازیتوری عمومی است — هیچ‌گونه راز، فایل سشن یا کلید خصوصی را commit نکنید.
+Modern Telegram video downloader bot (aiogram + yt-dlp).
 
-Quick Start (English)
+Send a video link — YouTube, Instagram, Facebook, or most other sites
+yt-dlp supports — pick a quality, and watch a live progress message
+(percent bar, size, speed, ETA, upload percent) edited in place.
+The video is delivered streamable, directly playable in Telegram,
+with no forwarded-from header.
 
-1. Create and activate a virtual environment and install dependencies:
+## Features
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+- 🌐 First step asks the user's language: Deutsch, English, فارسی,
+  Русский, العربية. All bot messages are localized; `/language`
+  changes it any time.
+- 🎬 YouTube (cookie-free via a PO Token provider), Instagram,
+  Facebook, and generic web links. Private/login-walled content
+  returns a friendly localized error.
+- ⬇️ Quality buttons with readable labels (e.g. `720p • HD`) and
+  approximate sizes; only actually available qualities are shown.
+- 📊 Live download/upload progress in a single edited message.
+- 🗄️ Cache: with the optional Telethon userbot configured, files are
+  uploaded once to a randomly picked private cache channel
+  (`data/channels.json`; the channel's last upload must be older than
+  a random 5–10 minutes) and copied to users with `copy_message`, so
+  large files (up to ~2 GB) work and repeat requests are instant.
+- 🔁 "Download another quality" button after delivery.
 
-2. Keep secrets outside the repository:
+## Configuration
 
-- Put trigger-time secrets (bot token, Telethon API ID/HASH) into an environment file loaded by systemd or CI. Do not commit `.env`.
-- Store Telethon session files and cookies under `config/secrets/` (this path is ignored by `.gitignore`).
+Secrets never live in this repository. At runtime the bot reads:
 
-3. Start the service (systemd):
+- `BOT_TOKEN` environment variable, or `data/bot_token.txt`
+  (mode 600, gitignored).
+- Optional Telethon userbot: `data/telethon.env`
+  (`TELETHON_API_ID`, `TELETHON_API_HASH`, `DOWN_CHANNEL`) and
+  `data/telethon.session`, created once with `login_userbot.py`.
+- `data/channels.json`: cache channels the userbot can post to and
+  the bot administrates.
 
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable downyouter-bot.service
-sudo systemctl start downyouter-bot.service
-sudo journalctl -u downyouter-bot.service -f
-```
+`data/`, `cache/`, `.venv/`, session files and the PO Token provider
+checkout are all gitignored.
 
-Deploy key (recommended)
-
-Create a secure key file outside the repo (e.g. `~/.ssh/downyouter_deploy_key`) and add the public key to GitHub as a deploy key.
-
-Notes on public repositories
-
-- The provided `.gitignore` excludes environment files, session files, cookies, logs and database files. Verify before committing.
-- If a secret was accidentally committed, remove it from the history before pushing.
-
---
-
-راهنمای سریع (فارسی)
-
-DownYouter — یک ربات دانلود یوتیوب به تلگرام است که از منطق دانلود `javidnaman_bot` استفاده می‌کند و می‌تواند فایل‌های بزرگ را از طریق یک userbot آپلود کند.
-
-راه‌اندازی سریع:
-
-1. ساخت virtualenv و نصب وابستگی‌ها:
+## Run
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt
+BOT_TOKEN=... .venv/bin/python run.py
 ```
 
-2. قرار دادن اسرار خارج از ریپو:
-
-- توکن بات و شناسه/هش Telethon را در `.env` یا فایل محیطی که systemd می‌خواند قرار دهید؛ این فایل را commit نکنید.
-- فایل‌های session و کوکی‌ها را در `config/secrets/` نگهداری کنید و از commit آن‌ها خودداری کنید.
-
-3. اجرای سرویس با systemd:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable downyouter-bot.service
-sudo systemctl start downyouter-bot.service
-sudo journalctl -u downyouter-bot.service -f
-```
-
-فایل‌هایی که نباید در ریپازیتوری عمومی قرار گیرند:
-
-- `.env`, `config/secrets/*`, `*.session`, `cookies.txt`, فایل‌های لاگ، پایگاه‌های داده، کلیدهای خصوصی.
-
-اگر مایلید، من می‌توانم به‌صورت ایمن اولین push را برایتان انجام دهم. در این صورت، تایید کنید که می‌خواهید من از توکن ارائه‌شده برای push استفاده کنم.
+For cookie-free YouTube downloads, build the
+[bgutil PO Token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
+into `bgutil-provider/` (script mode) and keep
+`YOUTUBE_POT_ENABLED=1` (default).

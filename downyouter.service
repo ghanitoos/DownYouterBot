@@ -1,0 +1,37 @@
+# systemd user-service template for DownYouterBot.
+# Install (later, once secrets exist):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/workspace/downyouter/downyouter.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now downyouter.service
+#   journalctl --user -u downyouter.service -f
+#
+# Secrets live in the EnvironmentFile below (never commit it). BOT_TOKEN is
+# injected by Muse's secure credential flow as a dynamic-credential
+# surrogate; the HTTPS proxy environment variables must also be present in
+# that file (or inherited) so api.telegram.org requests pass through the
+# egress proxy that substitutes the real token.
+#
+# Recovery after VM replacement: ~/workspace persists, so the code, venv,
+# cache and data survive. Re-copy this unit, restore the EnvironmentFile
+# (secrets are re-issued through the secure credential flow), then
+# daemon-reload + enable --now as above. If the venv breaks across a Python
+# upgrade, recreate it: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+
+[Unit]
+Description=DownYouterBot Telegram YouTube downloader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/downyouter
+EnvironmentFile=%h/workspace/downyouter/.env
+# run.py obtains the BOT_TOKEN surrogate from Muse's secure credential flow
+# (existing custom.telegram credential, bot @GhadamAiBot) and execs bot.py.
+ExecStart=%h/workspace/downyouter/.venv/bin/python %h/workspace/downyouter/run.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
