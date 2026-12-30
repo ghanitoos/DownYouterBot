@@ -23,13 +23,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, Router
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    ChatMemberUpdated,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -53,6 +55,7 @@ from downloader import (
 )
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
+from notify import admin_user_notice, notify_admins
 from progress import format_bytes, format_duration, local_number, render_status
 from userbot import upload_to_channel
 
@@ -556,6 +559,89 @@ def _limit_message(lang: str) -> str:
              limit=local_number(lang, _daily_limit()))
 
 
+# -- admin notifications: new / blocked / returned users ---------------------
+# Fire-and-forget: notifying admins must never delay or break the user's
+# own flow, and a failed send to one admin is logged and skipped.
+_notify_tasks: set[asyncio.Task] = set()
+
+
+def _schedule_admin_notice(bot: Bot, kind: str, user) -> None:
+    text = admin_user_notice(
+        kind,
+        user_id=user.id,
+        first_name=getattr(user, "first_name", None),
+        last_name=getattr(user, "last_name", None),
+        username=getattr(user, "username", None),
+        language=(languages.get(user.id)
+                  or getattr(user, "language_code", None)),
+    )
+    task = asyncio.create_task(
+        notify_admins(bot, _admin_ids(), text, exclude_id=user.id))
+    _notify_tasks.add(task)
+    task.add_done_callback(_notify_tasks.discard)
+
+
+class _AdminNoticeMiddleware(BaseMiddleware):
+    """Report a user's first private contact (and return after a block).
+
+    Runs on messages and callbacks, so /start and any other first
+    contact are covered; db.register_user only reports a transition
+    once, so repeat /start presses stay silent.
+    """
+
+    async def __call__(self, handler, event, data):
+        try:
+            self._maybe_notify(event, data)
+        except Exception:
+            logger.exception("admin notice check failed")
+        return await handler(event, data)
+
+    @staticmethod
+    def _maybe_notify(event, data) -> None:
+        user = getattr(event, "from_user", None)
+        if user is None or getattr(user, "is_bot", False):
+            return
+        message = event if isinstance(event, Message) \
+            else getattr(event, "message", None)
+        if message is not None and message.chat.type != "private":
+            return
+        # language stays untouched here: the chosen UI language is stored
+        # on language selection, not overwritten by the Telegram locale.
+        status = db.register_user(user.id, username=user.username,
+                                  first_name=user.first_name)
+        if status is None:
+            return
+        bot = data.get("bot") or getattr(event, "bot", None)
+        if bot is not None:
+            _schedule_admin_notice(bot, status, user)
+
+
+router.message.outer_middleware(_AdminNoticeMiddleware())
+router.callback_query.outer_middleware(_AdminNoticeMiddleware())
+
+
+@router.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated, bot: Bot) -> None:
+    """User blocked (kicked) or unblocked (member) the bot in private."""
+    if event.chat.type != "private":
+        return
+    user = event.from_user
+    if user is None or user.is_bot:
+        return
+    new_status = event.new_chat_member.status
+    if new_status == ChatMemberStatus.KICKED:
+        blocked = True
+    elif new_status in (ChatMemberStatus.MEMBER,
+                        ChatMemberStatus.RESTRICTED):
+        blocked = False
+    else:
+        return
+    status = db.set_blocked(user.id, blocked, username=user.username,
+                            first_name=user.first_name)
+    if status is not None:
+        _schedule_admin_notice(bot, status, user)
+
+
 # -- admin panel -------------------------------------------------------------
 # Panel texts are Persian (the admin's language); user-facing limit/access
 # messages stay localized via i18n.
@@ -577,6 +663,7 @@ def _admin_home_view() -> tuple[str, InlineKeyboardMarkup]:
         "🛠 پنل مدیریت LoadingDown",
         "",
         f"👥 کاربران: {stats['users']}",
+        f"🚫 بلاک‌کرده‌ها: {stats.get('blocked_users', 0)}",
         f"📥 دانلود امروز: {stats['downloads_today']}",
         f"📦 دانلود کل: {stats['downloads_total']}",
         f"🗄 ورودی‌های کش: {stats['cache_entries']}",
@@ -637,8 +724,9 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     for row in rows:
         username = f"@{row['username']}" if row.get("username") else "—"
         phone = row.get("phone") or "—"
+        blocked = " • 🚫 بلاک" if row.get("blocked_at") else ""
         lines.append(
-            f"• {_user_label(row)}\n"
+            f"• {_user_label(row)}{blocked}\n"
             f"   🆔 {row['user_id']} • {username} • 📱 {phone}\n"
             f"   📥 کل: {row['total_downloads']} • امروز: {row['today_downloads']}"
             f" • آخرین فعالیت: {str(row['last_seen_at'])[:10]}")
@@ -680,6 +768,8 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
         username = f"@{stats['username']}" if stats.get("username") else "—"
         phone = stats.get("phone") or "—"
         lines.append(f"🆔 آیدی: {user_id} • یوزرنیم: {username} • 📱 موبایل: {phone}")
+        if stats.get("blocked_at"):
+            lines.append(f"🚫 ربات را بلاک کرده است (از {str(stats['blocked_at'])[:10]})")
         lines.append(f"📥 دانلود کل: {stats['total_downloads']} • "
                      f"امروز: {stats['today_downloads']} از {_daily_limit()}")
     lines.append("")

@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS users (
     first_name  TEXT,
     language    TEXT,
     created_at  TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL
+    last_seen_at TEXT NOT NULL,
+    blocked_at  TEXT
 );
 CREATE TABLE IF NOT EXISTS cache (
     media_id       TEXT NOT NULL,
@@ -130,7 +131,7 @@ class Database:
     # Columns added after the first release; ALTER only when missing so
     # existing databases upgrade in place without losing history.
     _EXTRA_COLUMNS = {
-        "users": {"phone": "TEXT"},
+        "users": {"phone": "TEXT", "blocked_at": "TEXT"},
         "cache": {"uploader": "TEXT", "duration": "INTEGER",
                   "source": "TEXT", "upload_date": "TEXT"},
         "downloads": {"performer": "TEXT", "uploader": "TEXT",
@@ -167,6 +168,100 @@ class Database:
                 (user_id, username, first_name, language, now, now),
             )
             self._conn.commit()
+
+    def get_user(self, user_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def register_user(self, user_id: int, username: str | None = None,
+                      first_name: str | None = None,
+                      language: str | None = None) -> str | None:
+        """Record a private-chat contact; report noteworthy transitions.
+
+        Returns "new" the first time a user is ever seen, "returned" when
+        a user who had blocked the bot contacts it again, else None.
+        This is what drives the one-time admin notifications, so repeat
+        /start presses by a known user return None.
+        """
+        now = _now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT blocked_at FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO users(user_id, username, first_name, language,
+                                      created_at, last_seen_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, username, first_name, language, now, now),
+                )
+                self._conn.commit()
+                return "new"
+            was_blocked = row[0] is not None
+            self._conn.execute(
+                """
+                UPDATE users SET
+                    username = COALESCE(?, username),
+                    first_name = COALESCE(?, first_name),
+                    language = COALESCE(?, language),
+                    last_seen_at = ?,
+                    blocked_at = NULL
+                WHERE user_id = ?
+                """,
+                (username, first_name, language, now, user_id),
+            )
+            self._conn.commit()
+            return "returned" if was_blocked else None
+
+    def set_blocked(self, user_id: int, blocked: bool,
+                    username: str | None = None,
+                    first_name: str | None = None) -> str | None:
+        """Record a block/unblock transition from my_chat_member.
+
+        Returns "blocked" / "returned" only on an actual change, so
+        duplicate updates never re-notify the admins. A user who was
+        never recorded (e.g. they blocked the bot before this feature
+        existed) is inserted, and the transition is still reported.
+        """
+        now = _now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT blocked_at FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO users(user_id, username, first_name,
+                                      created_at, last_seen_at, blocked_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, username, first_name, now, now,
+                     now if blocked else None),
+                )
+                self._conn.commit()
+                return "blocked" if blocked else "returned"
+            was_blocked = row[0] is not None
+            if blocked == was_blocked:
+                return None
+            self._conn.execute(
+                """
+                UPDATE users SET
+                    username = COALESCE(?, username),
+                    first_name = COALESCE(?, first_name),
+                    last_seen_at = ?,
+                    blocked_at = ?
+                WHERE user_id = ?
+                """,
+                (username, first_name, now, now if blocked else None,
+                 user_id),
+            )
+            self._conn.commit()
+            return "blocked" if blocked else "returned"
 
     def set_phone(self, user_id: int, phone: str,
                   username: str | None = None,
@@ -451,6 +546,9 @@ class Database:
         with self._lock:
             users = int(self._conn.execute(
                 "SELECT COUNT(*) FROM users").fetchone()[0])
+            blocked_users = int(self._conn.execute(
+                "SELECT COUNT(*) FROM users "
+                "WHERE blocked_at IS NOT NULL").fetchone()[0])
             total = int(self._conn.execute(
                 "SELECT COUNT(*) FROM downloads").fetchone()[0])
             today = int(self._conn.execute(
@@ -467,6 +565,7 @@ class Database:
                 "GROUP BY kind ORDER BY n DESC LIMIT 1").fetchone()
         return {
             "users": users,
+            "blocked_users": blocked_users,
             "downloads_total": total,
             "downloads_today": today,
             "cache_entries": cached,
