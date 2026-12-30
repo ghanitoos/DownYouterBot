@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS cache (
     kind           TEXT NOT NULL DEFAULT 'video',
     title          TEXT,
     performer      TEXT,
+    uploader       TEXT,
+    duration       INTEGER,
+    source         TEXT,
+    upload_date    TEXT,
     caption        TEXT,
     source_url     TEXT,
     file_id        TEXT,
@@ -45,6 +49,11 @@ CREATE TABLE IF NOT EXISTS downloads (
     kind           TEXT NOT NULL DEFAULT 'video',
     quality        TEXT NOT NULL,
     title          TEXT,
+    performer      TEXT,
+    uploader       TEXT,
+    duration       INTEGER,
+    source         TEXT,
+    upload_date    TEXT,
     source_url     TEXT,
     file_id        TEXT,
     channel_id     INTEGER,
@@ -79,7 +88,27 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._migrate_columns()
             self._conn.commit()
+
+    # Columns added after the first release; ALTER only when missing so
+    # existing databases upgrade in place without losing history.
+    _EXTRA_COLUMNS = {
+        "cache": {"uploader": "TEXT", "duration": "INTEGER",
+                  "source": "TEXT", "upload_date": "TEXT"},
+        "downloads": {"performer": "TEXT", "uploader": "TEXT",
+                      "duration": "INTEGER", "source": "TEXT",
+                      "upload_date": "TEXT"},
+    }
+
+    def _migrate_columns(self) -> None:
+        for table, columns in self._EXTRA_COLUMNS.items():
+            existing = {row[1] for row in
+                        self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns.items():
+                if name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     # -- users ------------------------------------------------------------
     def upsert_user(self, user_id: int, username: str | None = None,
@@ -117,19 +146,29 @@ class Database:
                     channel_id: int | None = None,
                     title: str | None = None, performer: str | None = None,
                     source_url: str | None = None,
-                    kind: str | None = None) -> None:
+                    kind: str | None = None,
+                    uploader: str | None = None,
+                    duration: int | None = None,
+                    source: str | None = None,
+                    upload_date: str | None = None) -> None:
         now = _now()
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO cache(media_id, quality, kind, title, performer,
+                                  uploader, duration, source, upload_date,
                                   caption, source_url, file_id, channel_id,
                                   channel_msg_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(media_id, quality) DO UPDATE SET
                     kind = excluded.kind,
                     title = COALESCE(excluded.title, cache.title),
                     performer = COALESCE(excluded.performer, cache.performer),
+                    uploader = COALESCE(excluded.uploader, cache.uploader),
+                    duration = COALESCE(excluded.duration, cache.duration),
+                    source = COALESCE(excluded.source, cache.source),
+                    upload_date = COALESCE(excluded.upload_date,
+                                           cache.upload_date),
                     caption = COALESCE(excluded.caption, cache.caption),
                     source_url = COALESCE(excluded.source_url, cache.source_url),
                     file_id = COALESCE(excluded.file_id, cache.file_id),
@@ -139,7 +178,8 @@ class Database:
                     updated_at = excluded.updated_at
                 """,
                 (media_id, str(quality), kind or _kind_of(str(quality)),
-                 title, performer, caption, source_url, file_id, channel_id,
+                 title, performer, uploader, duration, source, upload_date,
+                 caption, source_url, file_id, channel_id,
                  channel_msg_id, now, now),
             )
             self._conn.commit()
@@ -152,18 +192,25 @@ class Database:
                         file_id: str | None = None,
                         channel_id: int | None = None,
                         channel_msg_id: int | None = None,
-                        created_at: str | None = None) -> int:
+                        created_at: str | None = None,
+                        performer: str | None = None,
+                        uploader: str | None = None,
+                        duration: int | None = None,
+                        source: str | None = None,
+                        upload_date: str | None = None) -> int:
         self.upsert_user(user_id)
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO downloads(user_id, media_id, kind, quality, title,
-                                      source_url, file_id, channel_id,
-                                      channel_msg_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      performer, uploader, duration, source,
+                                      upload_date, source_url, file_id,
+                                      channel_id, channel_msg_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, media_id, kind or _kind_of(str(quality)),
-                 str(quality), title, source_url, file_id, channel_id,
+                 str(quality), title, performer, uploader, duration, source,
+                 upload_date, source_url, file_id, channel_id,
                  channel_msg_id, created_at or _now()),
             )
             self._conn.commit()
@@ -261,6 +308,11 @@ class Database:
                 self.record_download(
                     user_id, media_id, quality,
                     title=cached.get("title"),
+                    performer=cached.get("performer"),
+                    uploader=cached.get("uploader"),
+                    duration=cached.get("duration"),
+                    source=cached.get("source"),
+                    upload_date=cached.get("upload_date"),
                     file_id=cached.get("file_id"),
                     channel_id=cached.get("channel_id"),
                     channel_msg_id=cached.get("channel_msg_id"),

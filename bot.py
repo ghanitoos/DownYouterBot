@@ -20,6 +20,7 @@ import logging
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, Router
@@ -36,6 +37,7 @@ from aiogram.types import (
 )
 
 from db import Database
+from display import button_text, clean_title, list_item_text
 from config import Settings, load_settings
 from downloader import (
     AUDIO_BITRATES,
@@ -202,14 +204,11 @@ def _downloads_view(user_id: int, lang: str, page: int):
     if total == 0:
         return t(lang, "downloads_empty"), _main_keyboard(lang)
     buttons = []
+    lines = [t(lang, "downloads_title"), ""]
     for row in rows:
-        icon = "🎵" if row["kind"] == "audio" else "🎬"
-        quality = (f"{row['quality'][5:]} kbps" if row["kind"] == "audio"
-                   else f"{row['quality']}p")
-        date = (row["created_at"] or "")[:10]
-        title = (row["title"] or row["media_id"])[:40]
+        lines.append(list_item_text(row, lang))
         buttons.append([InlineKeyboardButton(
-            text=f"{icon} {title} • {quality} • {date}",
+            text=button_text(row, lang),
             callback_data=f"hist_item|{row['id']}")])
     nav = []
     if page > 0:
@@ -220,7 +219,7 @@ def _downloads_view(user_id: int, lang: str, page: int):
             text=t(lang, "next_btn"), callback_data=f"hist|{page + 1}"))
     if nav:
         buttons.append(nav)
-    return t(lang, "downloads_title"), InlineKeyboardMarkup(inline_keyboard=buttons)
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @router.message(Command("downloads"))
@@ -274,9 +273,9 @@ async def on_download_item(query: CallbackQuery) -> None:
     await query.answer()
     # Re-send purely from Telegram identifiers; nothing is stored locally.
     entry = {"file_id": row["file_id"], "title": row["title"],
-             "performer": None}
+             "performer": row.get("performer") or row.get("uploader")}
     cached = db.cache_get(row["media_id"], row["quality"]) or {}
-    entry["performer"] = cached.get("performer")
+    entry["performer"] = entry["performer"] or cached.get("performer")
     caption = cached.get("caption")
     sent = False
     if row["file_id"]:
@@ -473,7 +472,8 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
         return
     slim_info = {
         key: info.get(key)
-        for key in ("title", "duration", "uploader", "description")
+        for key in ("title", "duration", "uploader", "channel", "artist",
+                    "track", "upload_date", "timestamp", "description")
     }
     slim_info["formats"] = [
         {k: f.get(k) for k in ("width", "height", "filesize", "filesize_approx")}
@@ -491,6 +491,25 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
     except TelegramBadRequest:
         pass
     await _show_quality_menu(message, media_id, lang)
+
+
+def _meta_from(info: dict | None, source: str) -> dict:
+    """Readable metadata stored with cache/history rows."""
+    info = info or {}
+    upload_date = info.get("upload_date")
+    if not upload_date and info.get("timestamp"):
+        try:
+            upload_date = datetime.fromtimestamp(
+                int(info["timestamp"]), tz=timezone.utc).strftime("%Y%m%d")
+        except (TypeError, ValueError, OSError):
+            upload_date = None
+    return {
+        "uploader": (info.get("uploader") or info.get("channel")
+                     or info.get("artist")),
+        "duration": int(info["duration"]) if info.get("duration") else None,
+        "source": source,
+        "upload_date": str(upload_date) if upload_date else None,
+    }
 
 
 def _friendly_error(source: str, text: str, lang: str) -> str:
@@ -625,7 +644,8 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                    kind: str = "video", title: str | None = None,
                    performer: str | None = None,
                    duration: int | None = None,
-                   source_url: str | None = None) -> dict:
+                   source_url: str | None = None,
+                   meta: dict | None = None) -> dict:
     """Upload/send the file, store only Telegram ids, delete the local file.
 
     Returns {"file_id":..., "channel_id":..., "channel_msg_id":...}.
@@ -655,7 +675,7 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                    "channel_msg_id": channel_msg_id}
             db.cache_store(media_id, quality, caption=caption, title=title,
                            performer=performer, source_url=source_url,
-                           kind=kind, **ids)
+                           kind=kind, **(meta or {}), **ids)
             return ids
     if path.stat().st_size > settings.max_filesize:
         raise RuntimeError("file is larger than direct-send limit (too large)")
@@ -676,7 +696,8 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
     ids = {"file_id": _file_id_of(sent), "channel_id": None,
            "channel_msg_id": None}
     db.cache_store(media_id, quality, caption=caption, title=title,
-                   performer=performer, source_url=source_url, kind=kind, **ids)
+                   performer=performer, source_url=source_url, kind=kind,
+                   **(meta or {}), **ids)
     _delete_local(path)
     return ids
 
@@ -684,10 +705,12 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
 async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
                   status: Message, lang: str, kind: str = "video",
                   title: str | None = None, source_url: str | None = None,
-                  ids: dict | None = None) -> None:
+                  ids: dict | None = None, meta: dict | None = None,
+                  performer: str | None = None) -> None:
     ids = ids or {}
     db.record_download(
         user_id, media_id, quality, kind=kind, title=title,
+        performer=performer, **(meta or {}),
         source_url=source_url, file_id=ids.get("file_id"),
         channel_id=ids.get("channel_id"),
         channel_msg_id=ids.get("channel_msg_id"))
@@ -711,20 +734,26 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
     url = request.get("url") or f"https://www.youtube.com/watch?v={media_id}"
     source = request.get("source") or detect_source(url)
     info = request.get("info") or {}
-    title = info.get("title") or t(lang, "video")
-    performer = info.get("uploader")
+    # Clean, readable title for storage/display; raw info stays for captions.
+    title = clean_title(info.get("title") or info.get("track")) or t(lang, "video")
+    performer = info.get("uploader") or info.get("channel") or info.get("artist")
     duration = int(info["duration"]) if info.get("duration") else None
+    meta = _meta_from(info, source)
     reporter = ProgressReporter(status, title, lang, kind=kind)
     path: Path | None = None
     try:
         db.upsert_user(user_id, language=lang)
         entry = db.cache_get(media_id, cache_quality) or {}
         caption = entry.get("caption")
+        entry_meta = {k: entry.get(k) or meta.get(k)
+                      for k in ("uploader", "duration", "source", "upload_date")}
+        entry_performer = entry.get("performer") or performer
         if entry.get("file_id") and await _send_cached(
                 bot, user_id, entry, caption, kind=kind):
             await _finish(bot, user_id, media_id, cache_quality, status, lang,
-                          kind=kind, title=entry.get("title") or title,
+                          kind=kind, title=clean_title(entry.get("title")) or title,
                           source_url=entry.get("source_url") or url,
+                          meta=entry_meta, performer=entry_performer,
                           ids={"file_id": entry.get("file_id"),
                                "channel_id": entry.get("channel_id"),
                                "channel_msg_id": entry.get("channel_msg_id")})
@@ -739,8 +768,9 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                     message_id=int(entry["channel_msg_id"]),
                 )
                 await _finish(bot, user_id, media_id, cache_quality, status, lang,
-                              kind=kind, title=entry.get("title") or title,
+                              kind=kind, title=clean_title(entry.get("title")) or title,
                               source_url=entry.get("source_url") or url,
+                              meta=entry_meta, performer=entry_performer,
                               ids={"file_id": entry.get("file_id"),
                                    "channel_id": int(channel_id),
                                    "channel_msg_id": int(entry["channel_msg_id"])})
@@ -766,9 +796,11 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
         if not caption:
             if not info.get("title"):
                 info = await extract_metadata(settings, url) or {}
-                title = info.get("title") or title
-                performer = info.get("uploader") or performer
+                title = clean_title(info.get("title")) or title
+                performer = (info.get("uploader") or info.get("channel")
+                             or performer)
                 duration = int(info["duration"]) if info.get("duration") else duration
+                meta = _meta_from(info, source)
             caption = (build_audio_caption(info, url, quality) if kind == "audio"
                        else build_caption(info, url, quality))
 
@@ -777,10 +809,11 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                        title=title if kind == "audio" else title,
                        performer=performer if kind == "audio" else None,
                        duration=duration if kind == "audio" else None,
-                       source_url=url)
+                       source_url=url, meta=meta)
         path = None  # already deleted by _deliver
         await _finish(bot, user_id, media_id, cache_quality, status, lang,
-                      kind=kind, title=title, source_url=url, ids=ids)
+                      kind=kind, title=title, source_url=url, ids=ids,
+                      meta=meta, performer=performer)
     except Exception as exc:  # noqa: BLE001 - report to user, log details
         logger.exception("download failed for %s@%s", media_id, cache_quality)
         _delete_local(path)
