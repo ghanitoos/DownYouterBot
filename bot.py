@@ -114,16 +114,19 @@ def _user_lang(user) -> str:
     return languages.resolve(user.id, getattr(user, "language_code", None))
 
 
-def _main_keyboard(lang: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def _main_keyboard(lang: str, user_id: int | None = None) -> InlineKeyboardMarkup:
+    rows = [
         [InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads")],
         [
             InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
             InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
         ],
-        [InlineKeyboardButton(text=t(lang, "share_phone_btn"),
-                              callback_data="sharephone")],
-    ])
+    ]
+    # Once we have the user's phone number, never ask for it again.
+    if user_id is None or not db.get_phone(user_id):
+        rows.append([InlineKeyboardButton(text=t(lang, "share_phone_btn"),
+                                          callback_data="sharephone")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _language_keyboard() -> InlineKeyboardMarkup:
@@ -136,10 +139,10 @@ async def _send_welcome(message: Message, lang: str) -> None:
     if WELCOME_PHOTO.exists():
         await message.answer_photo(
             FSInputFile(WELCOME_PHOTO), caption=t(lang, "welcome"),
-            reply_markup=_main_keyboard(lang),
+            reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None),
         )
     else:
-        await message.reply(t(lang, "welcome"), reply_markup=_main_keyboard(lang))
+        await message.reply(t(lang, "welcome"), reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None))
 
 
 @router.message(Command("start"))
@@ -190,7 +193,7 @@ async def on_language_choice(query: CallbackQuery) -> None:
 @router.message(Command("help"))
 async def help_cmd(message: Message) -> None:
     lang = _user_lang(message.from_user)
-    await message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+    await message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None))
 
 
 @router.callback_query(lambda c: c.data == "help")
@@ -198,7 +201,7 @@ async def on_help(query: CallbackQuery) -> None:
     await query.answer()
     if query.message:
         lang = _user_lang(query.from_user)
-        await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+        await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang, query.from_user.id))
 
 
 @router.callback_query(lambda c: c.data == "sharephone")
@@ -246,7 +249,7 @@ def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
         text = t(lang, "downloads_empty")
         if notice:
             text = f"{notice}\n\n{text}"
-        return text, _main_keyboard(lang)
+        return text, _main_keyboard(lang, user_id)
     page = clamp_page(total, page, PAGE_SIZE)
     if not rows:  # page emptied by a deletion: reload the clamped page
         rows, total = db.list_downloads(user_id, PAGE_SIZE,
@@ -1095,7 +1098,7 @@ async def catch_link(message: Message) -> None:
     if not url:
         if message.text and not message.text.startswith("/"):
             lang = _user_lang(user)
-            await message.reply(t(lang, "no_link"), reply_markup=_main_keyboard(lang))
+            await message.reply(t(lang, "no_link"), reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None))
         return
     if user and not languages.get(user.id):
         # Language first; the link is processed right after the choice.

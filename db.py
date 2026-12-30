@@ -178,6 +178,13 @@ class Database:
                 "UPDATE users SET phone=? WHERE user_id=?", (phone, user_id))
             self._conn.commit()
 
+    def get_phone(self, user_id: int) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT phone FROM users WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return row[0] if row and row[0] else None
+
     # -- global cache (Telegram identifiers only, no local files) ---------
     def cache_get(self, media_id: str, quality: int | str) -> dict | None:
         with self._lock:
