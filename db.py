@@ -1,0 +1,282 @@
+"""SQLite storage for LoadingDown: users, global cache, download history.
+
+Design: downloaded files are NOT kept on this machine. Once a file is in a
+Telegram cache channel (or sent directly), only its Telegram identifiers
+(file_id and/or channel_id+message_id) are stored here, and the local file
+is deleted. Repeat requests and the per-user history are served purely
+from those identifiers.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id     INTEGER PRIMARY KEY,
+    username    TEXT,
+    first_name  TEXT,
+    language    TEXT,
+    created_at  TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cache (
+    media_id       TEXT NOT NULL,
+    quality        TEXT NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'video',
+    title          TEXT,
+    performer      TEXT,
+    caption        TEXT,
+    source_url     TEXT,
+    file_id        TEXT,
+    channel_id     INTEGER,
+    channel_msg_id INTEGER,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (media_id, quality)
+);
+CREATE TABLE IF NOT EXISTS downloads (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL REFERENCES users(user_id),
+    media_id       TEXT NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'video',
+    quality        TEXT NOT NULL,
+    title          TEXT,
+    source_url     TEXT,
+    file_id        TEXT,
+    channel_id     INTEGER,
+    channel_msg_id INTEGER,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_downloads_user_date
+    ON downloads(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_downloads_media ON downloads(media_id);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _kind_of(quality: str) -> str:
+    return "audio" if str(quality).startswith("audio") else "video"
+
+
+class Database:
+    """Thread-safe SQLite wrapper (bot handlers + worker threads)."""
+
+    def __init__(self, data_dir: Path):
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir = data_dir
+        self.db_path = data_dir / "bot.db"
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    # -- users ------------------------------------------------------------
+    def upsert_user(self, user_id: int, username: str | None = None,
+                    first_name: str | None = None,
+                    language: str | None = None) -> None:
+        now = _now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO users(user_id, username, first_name, language,
+                                  created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(excluded.username, users.username),
+                    first_name = COALESCE(excluded.first_name, users.first_name),
+                    language = COALESCE(excluded.language, users.language),
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (user_id, username, first_name, language, now, now),
+            )
+            self._conn.commit()
+
+    # -- global cache (Telegram identifiers only, no local files) ---------
+    def cache_get(self, media_id: str, quality: int | str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM cache WHERE media_id=? AND quality=?",
+                (media_id, str(quality)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def cache_store(self, media_id: str, quality: int | str, *,
+                    file_id: str | None = None, caption: str | None = None,
+                    channel_msg_id: int | None = None,
+                    channel_id: int | None = None,
+                    title: str | None = None, performer: str | None = None,
+                    source_url: str | None = None,
+                    kind: str | None = None) -> None:
+        now = _now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO cache(media_id, quality, kind, title, performer,
+                                  caption, source_url, file_id, channel_id,
+                                  channel_msg_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(media_id, quality) DO UPDATE SET
+                    kind = excluded.kind,
+                    title = COALESCE(excluded.title, cache.title),
+                    performer = COALESCE(excluded.performer, cache.performer),
+                    caption = COALESCE(excluded.caption, cache.caption),
+                    source_url = COALESCE(excluded.source_url, cache.source_url),
+                    file_id = COALESCE(excluded.file_id, cache.file_id),
+                    channel_id = COALESCE(excluded.channel_id, cache.channel_id),
+                    channel_msg_id = COALESCE(excluded.channel_msg_id,
+                                              cache.channel_msg_id),
+                    updated_at = excluded.updated_at
+                """,
+                (media_id, str(quality), kind or _kind_of(str(quality)),
+                 title, performer, caption, source_url, file_id, channel_id,
+                 channel_msg_id, now, now),
+            )
+            self._conn.commit()
+
+    # -- per-user download history ----------------------------------------
+    def record_download(self, user_id: int, media_id: str,
+                        quality: int | str, *, kind: str | None = None,
+                        title: str | None = None,
+                        source_url: str | None = None,
+                        file_id: str | None = None,
+                        channel_id: int | None = None,
+                        channel_msg_id: int | None = None,
+                        created_at: str | None = None) -> int:
+        self.upsert_user(user_id)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO downloads(user_id, media_id, kind, quality, title,
+                                      source_url, file_id, channel_id,
+                                      channel_msg_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, media_id, kind or _kind_of(str(quality)),
+                 str(quality), title, source_url, file_id, channel_id,
+                 channel_msg_id, created_at or _now()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_downloads(self, user_id: int, limit: int = 10,
+                       offset: int = 0) -> tuple[list[dict], int]:
+        with self._lock:
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM downloads WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            rows = self._conn.execute(
+                """
+                SELECT * FROM downloads WHERE user_id=?
+                ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+                """,
+                (user_id, limit, offset),
+            ).fetchall()
+        return [dict(r) for r in rows], int(total)
+
+    def get_download(self, download_id: int, user_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM downloads WHERE id=? AND user_id=?",
+                (download_id, user_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # -- one-time / repeatable legacy migration ---------------------------
+    def migrate_legacy(self, cache_dir: Path | None = None) -> dict:
+        """Import cache_meta.json, downloads_log.jsonl and languages.json.
+
+        Idempotent: safe to run on every startup. Local cache files whose
+        record has a Telegram identifier are deleted; files without one
+        are kept and reported.
+        """
+        report = {"cache_records": 0, "downloads_imported": 0,
+                  "users_imported": 0, "files_deleted": [], "files_kept": []}
+
+        meta_path = self.data_dir / "cache_meta.json"
+        meta: dict = {}
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        for key, entry in meta.items():
+            if ":" not in key or not isinstance(entry, dict):
+                continue
+            media_id, quality = key.rsplit(":", 1)
+            self.cache_store(
+                media_id, quality,
+                file_id=entry.get("file_id"), caption=entry.get("caption"),
+                channel_msg_id=entry.get("channel_msg_id"),
+                channel_id=entry.get("channel_id"),
+                title=entry.get("title"), performer=entry.get("performer"),
+            )
+            report["cache_records"] += 1
+            path_raw = entry.get("path")
+            if path_raw and cache_dir is not None:
+                path = Path(path_raw)
+                has_telegram_id = bool(entry.get("file_id")) or bool(
+                    entry.get("channel_id") and entry.get("channel_msg_id"))
+                # Only ever delete inside the cache directory.
+                try:
+                    inside = path.resolve().is_relative_to(cache_dir.resolve())
+                except Exception:
+                    inside = False
+                if has_telegram_id and inside and path.exists():
+                    path.unlink()
+                    report["files_deleted"].append(path.name)
+                elif path.exists():
+                    report["files_kept"].append(path.name)
+
+        log_path = self.data_dir / "downloads_log.jsonl"
+        if log_path.exists():
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                    user_id = int(rec["telegram_id"])
+                    media_id = str(rec["video_id"])
+                    quality = str(rec["quality"])
+                    ts = str(rec["ts"])
+                except Exception:
+                    continue
+                with self._lock:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM downloads WHERE user_id=? AND "
+                        "media_id=? AND quality=? AND created_at=?",
+                        (user_id, media_id, quality, ts),
+                    ).fetchone()
+                if exists:
+                    continue
+                cached = self.cache_get(media_id, quality) or {}
+                self.record_download(
+                    user_id, media_id, quality,
+                    title=cached.get("title"),
+                    file_id=cached.get("file_id"),
+                    channel_id=cached.get("channel_id"),
+                    channel_msg_id=cached.get("channel_msg_id"),
+                    created_at=ts,
+                )
+                report["downloads_imported"] += 1
+
+        lang_path = self.data_dir / "languages.json"
+        if lang_path.exists():
+            try:
+                choices = json.loads(lang_path.read_text(encoding="utf-8"))
+            except Exception:
+                choices = {}
+            if isinstance(choices, dict):
+                for uid, lang in choices.items():
+                    if str(uid).isdigit():
+                        self.upsert_user(int(uid), language=str(lang))
+                        report["users_imported"] += 1
+        return report

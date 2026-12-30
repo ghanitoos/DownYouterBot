@@ -27,6 +27,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -34,7 +35,7 @@ from aiogram.types import (
     Message,
 )
 
-from cache import Cache
+from db import Database
 from config import Settings, load_settings
 from downloader import (
     AUDIO_BITRATES,
@@ -71,7 +72,7 @@ def _quality_label(lang: str, quality: int) -> str:
     return QUALITY_LABELS.get(quality, f"{quality}p")
 
 settings: Settings = load_settings()
-cache = Cache(settings.data_dir)
+db = Database(settings.data_dir)
 router = Router()
 
 # Pending link requests, persisted so quality buttons survive restarts.
@@ -109,10 +110,13 @@ def _user_lang(user) -> str:
 
 
 def _main_keyboard(lang: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
-        InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
-    ]])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads")],
+        [
+            InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
+            InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
+        ],
+    ])
 
 
 def _language_keyboard() -> InlineKeyboardMarkup:
@@ -161,6 +165,8 @@ async def on_language_choice(query: CallbackQuery) -> None:
         await query.answer()
         return
     languages.set(query.from_user.id, lang)
+    db.upsert_user(query.from_user.id, username=query.from_user.username,
+                   first_name=query.from_user.first_name, language=lang)
     await query.answer(t(lang, "language_saved"))
     if query.message is None:
         return
@@ -186,6 +192,115 @@ async def on_help(query: CallbackQuery) -> None:
     if query.message:
         lang = _user_lang(query.from_user)
         await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang))
+
+
+PAGE_SIZE = 10
+
+
+def _downloads_view(user_id: int, lang: str, page: int):
+    rows, total = db.list_downloads(user_id, PAGE_SIZE, page * PAGE_SIZE)
+    if total == 0:
+        return t(lang, "downloads_empty"), _main_keyboard(lang)
+    buttons = []
+    for row in rows:
+        icon = "🎵" if row["kind"] == "audio" else "🎬"
+        quality = (f"{row['quality'][5:]} kbps" if row["kind"] == "audio"
+                   else f"{row['quality']}p")
+        date = (row["created_at"] or "")[:10]
+        title = (row["title"] or row["media_id"])[:40]
+        buttons.append([InlineKeyboardButton(
+            text=f"{icon} {title} • {quality} • {date}",
+            callback_data=f"hist_item|{row['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "prev_btn"), callback_data=f"hist|{page - 1}"))
+    if (page + 1) * PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "next_btn"), callback_data=f"hist|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    return t(lang, "downloads_title"), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@router.message(Command("downloads"))
+async def downloads_cmd(message: Message) -> None:
+    lang = _user_lang(message.from_user)
+    if message.from_user:
+        db.upsert_user(message.from_user.id,
+                       username=message.from_user.username,
+                       first_name=message.from_user.first_name, language=lang)
+    text, keyboard = _downloads_view(message.from_user.id, lang, 0)
+    await message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: c.data == "mydownloads")
+async def on_my_downloads(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message:
+        lang = _user_lang(query.from_user)
+        text, keyboard = _downloads_view(query.from_user.id, lang, 0)
+        await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("hist|"))
+async def on_downloads_page(query: CallbackQuery) -> None:
+    try:
+        page = max(0, int((query.data or "").split("|", 1)[1]))
+    except ValueError:
+        page = 0
+    await query.answer()
+    if query.message:
+        lang = _user_lang(query.from_user)
+        text, keyboard = _downloads_view(query.from_user.id, lang, page)
+        try:
+            await query.message.edit_text(text, reply_markup=keyboard)
+        except TelegramBadRequest:
+            await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("hist_item|"))
+async def on_download_item(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    try:
+        download_id = int((query.data or "").split("|", 1)[1])
+    except ValueError:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    row = db.get_download(download_id, query.from_user.id)
+    if not row:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    await query.answer()
+    # Re-send purely from Telegram identifiers; nothing is stored locally.
+    entry = {"file_id": row["file_id"], "title": row["title"],
+             "performer": None}
+    cached = db.cache_get(row["media_id"], row["quality"]) or {}
+    entry["performer"] = cached.get("performer")
+    caption = cached.get("caption")
+    sent = False
+    if row["file_id"]:
+        sent = await _send_cached(query.bot, query.from_user.id, entry,
+                                  caption, kind=row["kind"])
+    if not sent and row["channel_id"] and row["channel_msg_id"]:
+        try:
+            await query.bot.copy_message(
+                chat_id=query.from_user.id, from_chat_id=int(row["channel_id"]),
+                message_id=int(row["channel_msg_id"]))
+            sent = True
+        except TelegramBadRequest:
+            sent = False
+    if not sent and cached.get("channel_id") and cached.get("channel_msg_id"):
+        try:
+            await query.bot.copy_message(
+                chat_id=query.from_user.id,
+                from_chat_id=int(cached["channel_id"]),
+                message_id=int(cached["channel_msg_id"]))
+            sent = True
+        except TelegramBadRequest:
+            sent = False
+    if not sent and query.message:
+        await query.message.reply(t(lang, "resend_failed"))
 
 
 OWNER_TELEGRAM_IDS = {647462399, 8172765210}  # SalmaN's accounts (@HugTheWorId, @Sackgasse)
@@ -494,12 +609,27 @@ async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None,
             return False
 
 
+def _delete_local(path: Path | None) -> None:
+    """Files never stay on this machine once Telegram has them."""
+    if path is None:
+        return
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        logger.exception("could not delete local file %s", path)
+
+
 async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                    path: Path, caption: str, reporter: ProgressReporter,
                    kind: str = "video", title: str | None = None,
                    performer: str | None = None,
-                   duration: int | None = None) -> None:
-    """Send the downloaded file to the user, via channel+userbot if configured."""
+                   duration: int | None = None,
+                   source_url: str | None = None) -> dict:
+    """Upload/send the file, store only Telegram ids, delete the local file.
+
+    Returns {"file_id":..., "channel_id":..., "channel_msg_id":...}.
+    """
     if settings.userbot_configured:
         try:
             await reporter.update("upload", percent=0, force=True)
@@ -512,17 +642,21 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                 raise
             logger.exception("userbot channel upload failed; sending directly")
         else:
+            # The file now lives in the cache channel: delete the local
+            # copy immediately, keep only the Telegram identifiers.
+            _delete_local(path)
             await reporter.update("send", percent=100, force=True)
             # copyMessage sends a fresh copy without the
             # "Forwarded from ..." header.
             copied = await bot.copy_message(
                 chat_id=user_id, from_chat_id=channel_id, message_id=channel_msg_id
             )
-            cache.store(media_id, quality, file_id=_file_id_of(copied),
-                        channel_msg_id=channel_msg_id, channel_id=channel_id,
-                        caption=caption, path=str(path),
-                        title=title, performer=performer)
-            return
+            ids = {"file_id": _file_id_of(copied), "channel_id": channel_id,
+                   "channel_msg_id": channel_msg_id}
+            db.cache_store(media_id, quality, caption=caption, title=title,
+                           performer=performer, source_url=source_url,
+                           kind=kind, **ids)
+            return ids
     if path.stat().st_size > settings.max_filesize:
         raise RuntimeError("file is larger than direct-send limit (too large)")
     await reporter.update("send", force=True)
@@ -539,19 +673,31 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
             )
     except TelegramBadRequest:
         sent = await bot.send_document(chat_id=user_id, document=FSInputFile(path), caption=caption)
-    cache.store(media_id, quality, file_id=_file_id_of(sent), caption=caption,
-                path=str(path), title=title, performer=performer)
+    ids = {"file_id": _file_id_of(sent), "channel_id": None,
+           "channel_msg_id": None}
+    db.cache_store(media_id, quality, caption=caption, title=title,
+                   performer=performer, source_url=source_url, kind=kind, **ids)
+    _delete_local(path)
+    return ids
 
 
 async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
-                  status: Message, lang: str, kind: str = "video") -> None:
-    cache.log_download(user_id, media_id, quality)
+                  status: Message, lang: str, kind: str = "video",
+                  title: str | None = None, source_url: str | None = None,
+                  ids: dict | None = None) -> None:
+    ids = ids or {}
+    db.record_download(
+        user_id, media_id, quality, kind=kind, title=title,
+        source_url=source_url, file_id=ids.get("file_id"),
+        channel_id=ids.get("channel_id"),
+        channel_msg_id=ids.get("channel_msg_id"))
     try:
         await status.delete()
     except TelegramBadRequest:
         pass
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=t(lang, "again_btn"), callback_data=f"again|{media_id}"),
+        InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads"),
     ]])
     await bot.send_message(user_id, t(lang, "done_audio" if kind == "audio" else "done"), reply_markup=keyboard)
 
@@ -569,12 +715,19 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
     performer = info.get("uploader")
     duration = int(info["duration"]) if info.get("duration") else None
     reporter = ProgressReporter(status, title, lang, kind=kind)
+    path: Path | None = None
     try:
-        entry = cache.get(media_id, cache_quality) or {}
+        db.upsert_user(user_id, language=lang)
+        entry = db.cache_get(media_id, cache_quality) or {}
         caption = entry.get("caption")
         if entry.get("file_id") and await _send_cached(
                 bot, user_id, entry, caption, kind=kind):
-            await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
+            await _finish(bot, user_id, media_id, cache_quality, status, lang,
+                          kind=kind, title=entry.get("title") or title,
+                          source_url=entry.get("source_url") or url,
+                          ids={"file_id": entry.get("file_id"),
+                               "channel_id": entry.get("channel_id"),
+                               "channel_msg_id": entry.get("channel_msg_id")})
             return
         if entry.get("channel_msg_id"):
             channel_id = entry.get("channel_id") or settings.down_channel
@@ -585,36 +738,30 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                     chat_id=user_id, from_chat_id=channel_id,
                     message_id=int(entry["channel_msg_id"]),
                 )
-                await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
+                await _finish(bot, user_id, media_id, cache_quality, status, lang,
+                              kind=kind, title=entry.get("title") or title,
+                              source_url=entry.get("source_url") or url,
+                              ids={"file_id": entry.get("file_id"),
+                                   "channel_id": int(channel_id),
+                                   "channel_msg_id": int(entry["channel_msg_id"])})
                 return
             except TelegramBadRequest:
                 pass
 
+        # No usable Telegram identifier: download fresh. Local files are
+        # never reused as a cache; they are deleted after delivery.
         await reporter.update("info", force=True)
+        await reporter.update("download", percent=0, force=True)
         if kind == "audio":
-            cached_candidates = [
-                c for c in sorted(settings.cache_dir.glob(f"{media_id}_{cache_quality}.*"))
-                if c.suffix not in (".part", ".ytdl") and c.stat().st_size > 0
-            ]
+            path = await download_audio(
+                settings, url, media_id, quality, progress_cb=reporter.from_thread
+            )
         else:
-            cached = settings.cache_dir / f"{media_id}_{quality}.mp4"
-            cached_candidates = [cached] if cached.exists() and cached.stat().st_size > 0 else []
-        if cached_candidates:
-            path = cached_candidates[0]
-            await reporter.update(
-                "convert" if kind == "audio" else "prepare", percent=100, force=True)
-        else:
-            await reporter.update("download", percent=0, force=True)
-            if kind == "audio":
-                path = await download_audio(
-                    settings, url, media_id, quality, progress_cb=reporter.from_thread
-                )
-            else:
-                path = await download_video(
-                    settings, url, media_id, quality, progress_cb=reporter.from_thread
-                )
-            await reporter.update(
-                "convert" if kind == "audio" else "prepare", percent=100, force=True)
+            path = await download_video(
+                settings, url, media_id, quality, progress_cb=reporter.from_thread
+            )
+        await reporter.update(
+            "convert" if kind == "audio" else "prepare", percent=100, force=True)
 
         if not caption:
             if not info.get("title"):
@@ -624,18 +771,19 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                 duration = int(info["duration"]) if info.get("duration") else duration
             caption = (build_audio_caption(info, url, quality) if kind == "audio"
                        else build_caption(info, url, quality))
-        cache.store(media_id, cache_quality, caption=caption, path=str(path),
-                    title=title if kind == "audio" else None,
-                    performer=performer if kind == "audio" else None)
 
-        await _deliver(bot, user_id, media_id, cache_quality, path, caption, reporter,
+        ids = await _deliver(bot, user_id, media_id, cache_quality, path, caption, reporter,
                        kind=kind,
-                       title=title if kind == "audio" else None,
+                       title=title if kind == "audio" else title,
                        performer=performer if kind == "audio" else None,
-                       duration=duration if kind == "audio" else None)
-        await _finish(bot, user_id, media_id, cache_quality, status, lang, kind=kind)
+                       duration=duration if kind == "audio" else None,
+                       source_url=url)
+        path = None  # already deleted by _deliver
+        await _finish(bot, user_id, media_id, cache_quality, status, lang,
+                      kind=kind, title=title, source_url=url, ids=ids)
     except Exception as exc:  # noqa: BLE001 - report to user, log details
         logger.exception("download failed for %s@%s", media_id, cache_quality)
+        _delete_local(path)
         await _edit_safe(status, _friendly_error(source, str(exc), lang))
 
 
@@ -757,12 +905,37 @@ def build_dispatcher() -> Dispatcher:
     return dp
 
 
+async def _register_commands(bot: Bot) -> None:
+    """Slash-command menu next to the message box, in all five languages."""
+    for lang in LANGUAGES:
+        commands = [
+            BotCommand(command="start", description=t(lang, "cmd_start")),
+            BotCommand(command="downloads", description=t(lang, "cmd_downloads")),
+            BotCommand(command="language", description=t(lang, "cmd_language")),
+            BotCommand(command="help", description=t(lang, "cmd_help")),
+        ]
+        try:
+            await bot.set_my_commands(commands, language_code=lang)
+        except TelegramBadRequest:
+            logger.exception("set_my_commands failed for %s", lang)
+    # Default menu (users without one of the five languages): English.
+    await bot.set_my_commands([
+        BotCommand(command="start", description=t("en", "cmd_start")),
+        BotCommand(command="downloads", description=t("en", "cmd_downloads")),
+        BotCommand(command="language", description=t("en", "cmd_language")),
+        BotCommand(command="help", description=t("en", "cmd_help")),
+    ])
+
+
 async def main() -> None:
+    report = db.migrate_legacy(settings.cache_dir)
+    logger.info("legacy migration: %s", report)
     bot = build_bot(settings)
     me = await bot.get_me()
     if isinstance(bot, SurrogateBot):
         bot._real_id = me.id
     logger.info("Bot running: @%s (userbot configured: %s)", me.username, settings.userbot_configured)
+    await _register_commands(bot)
     await build_dispatcher().start_polling(bot)
 
 
