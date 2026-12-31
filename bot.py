@@ -279,14 +279,59 @@ def _referral_link(user_id: int) -> str:
     return f"https://t.me/LoadingDownBot?start=ref_{user_id}"
 
 
+# -- referral reward ---------------------------------------------------------
+# Every 3 invited friends permanently raise the daily limit by
+# +2 files and +250 MB, up to level 3 (9+ friends: +6 files / +750 MB).
+# The bonus stacks on top of the admin-configured base limits.
+REFERRAL_FRIENDS_PER_LEVEL = 3
+REFERRAL_MAX_LEVEL = 3
+REFERRAL_FILES_PER_LEVEL = 2
+REFERRAL_MB_PER_LEVEL = 250
+
+
+def _referral_level(friends: int) -> int:
+    return min(REFERRAL_MAX_LEVEL,
+               max(0, friends) // REFERRAL_FRIENDS_PER_LEVEL)
+
+
+def _referral_bonus(friends: int) -> tuple[int, int, int]:
+    """(level, bonus files, bonus MB) for an invited-friends count."""
+    level = _referral_level(friends)
+    return (level, level * REFERRAL_FILES_PER_LEVEL,
+            level * REFERRAL_MB_PER_LEVEL)
+
+
+def _effective_limits(user_id: int | None = None,
+                      friends: int | None = None) -> dict:
+    """A user's real daily limits: base settings plus referral bonus."""
+    if friends is None:
+        friends = db.referral_count(user_id) if user_id is not None else 0
+    level, bonus_files, bonus_mb = _referral_bonus(friends)
+    needed = None
+    if level < REFERRAL_MAX_LEVEL:
+        needed = (level + 1) * REFERRAL_FRIENDS_PER_LEVEL - friends
+    return {
+        "friends": friends,
+        "level": level,
+        "bonus_files": bonus_files,
+        "bonus_mb": bonus_mb,
+        "friends_to_next": needed,
+        "file_limit": _daily_file_limit() + bonus_files,
+        "size_limit_mb": _daily_size_limit_mb() + bonus_mb,
+        "size_limit_bytes": (_daily_size_limit_mb() + bonus_mb)
+        * 1024 * 1024,
+    }
+
+
 def _profile_view(user_id: int, lang: str,
                   display_name_: str | None = None,
                   username: str | None = None):
     stats = db.profile_stats(user_id)
     today, total = stats["today"], stats["total"]
     admin = _is_admin(user_id)
-    file_limit = _daily_file_limit()
-    size_limit = _daily_size_limit_bytes()
+    limits = _effective_limits(user_id, friends=stats["referrals"])
+    file_limit = limits["file_limit"]
+    size_limit = limits["size_limit_bytes"]
     row = db.get_user(user_id) or {}
     name = display_name_ or row.get("first_name") or t(lang, "video")
     uname = username or row.get("username")
@@ -312,6 +357,19 @@ def _profile_view(user_id: int, lang: str,
     lines.append(t(lang, "profile_referral_line", link=link))
     lines.append(t(lang, "profile_friends_line",
                    count=local_number(lang, stats["referrals"])))
+    if not admin:
+        reward = {
+            "level": local_number(lang, limits["level"]),
+            "files": local_number(lang, limits["bonus_files"]),
+            "size": _format_size(limits["bonus_mb"] * 1024 * 1024, lang),
+        }
+        if limits["friends_to_next"] is None:
+            lines.append(t(lang, "profile_reward_max_line", **reward))
+        else:
+            lines.append(t(
+                lang, "profile_reward_line",
+                needed=local_number(lang, limits["friends_to_next"]),
+                **reward))
     lines += ["─" * 18, t(lang, "profile_today_title"), ""]
     if admin:
         lines.append(f"📲 {_format_size(today['bytes'], lang)}")
@@ -761,13 +819,14 @@ def _limit_status(user_id: int,
     """
     if _is_admin(user_id):
         return None
+    limits = _effective_limits(user_id)
     usage = db.usage_today(user_id)
-    if usage["files"] >= _daily_file_limit():
+    if usage["files"] >= limits["file_limit"]:
         return "files"
-    if usage["bytes"] >= _daily_size_limit_bytes():
+    if usage["bytes"] >= limits["size_limit_bytes"]:
         return "size"
     if approx_size and usage["bytes"] + approx_size > \
-            _daily_size_limit_bytes():
+            limits["size_limit_bytes"]:
         return "too_big"
     return None
 
@@ -779,18 +838,25 @@ def _limit_reached(user_id: int) -> bool:
 def _limit_message(lang: str, user_id: int | None = None,
                    reason: str | None = None,
                    approx_size: int | None = None) -> str:
+    limits = _effective_limits(user_id)
     if reason == "size":
-        return t(lang, "daily_size_limit_reached",
-                 limit=_format_size(_daily_size_limit_bytes(), lang))
-    if reason == "too_big":
-        remaining = _daily_size_limit_bytes()
+        text = t(lang, "daily_size_limit_reached",
+                 limit=_format_size(limits["size_limit_bytes"], lang))
+    elif reason == "too_big":
+        remaining = limits["size_limit_bytes"]
         if user_id is not None:
             remaining -= db.usage_today(user_id)["bytes"]
-        return t(lang, "daily_size_too_big",
+        text = t(lang, "daily_size_too_big",
                  size=_format_size(approx_size or 0, lang),
                  remaining=_format_size(max(0, remaining), lang))
-    return t(lang, "daily_file_limit_reached",
-             limit=local_number(lang, _daily_file_limit()))
+    else:
+        text = t(lang, "daily_file_limit_reached",
+                 limit=local_number(lang, limits["file_limit"]))
+    # While there is still room to grow, point at the invite reward.
+    if user_id is not None and not _is_admin(user_id) \
+            and limits["friends_to_next"] is not None:
+        text += "\n" + t(lang, "referral_limit_hint")
+    return text
 
 
 # -- admin notifications: new / blocked / returned users ---------------------
@@ -811,6 +877,39 @@ def _schedule_admin_notice(bot: Bot, kind: str, user) -> None:
     )
     task = asyncio.create_task(
         notify_admins(bot, _admin_ids(), text, exclude_id=user.id))
+    _notify_tasks.add(task)
+    task.add_done_callback(_notify_tasks.discard)
+
+
+async def _notify_referrer(bot: Bot, referrer_id: int) -> None:
+    """Tell an inviter a friend joined; congratulate on a level-up.
+
+    Fire-and-forget: a blocked/unreachable inviter is silently skipped
+    and must never break the new user's own flow.
+    """
+    try:
+        friends = db.referral_count(referrer_id)
+        lang = languages.get(referrer_id)
+        if lang not in LANGUAGES:
+            row = db.get_user(referrer_id) or {}
+            lang = row.get("language") if row.get("language") in LANGUAGES \
+                else "en"
+        text = t(lang, "referral_joined_notice",
+                 count=local_number(lang, friends))
+        if _referral_level(friends) > _referral_level(friends - 1):
+            limits = _effective_limits(referrer_id, friends=friends)
+            text += "\n" + t(
+                lang, "referral_level_up_notice",
+                level=local_number(lang, limits["level"]),
+                files=local_number(lang, limits["file_limit"]),
+                size=_format_size(limits["size_limit_bytes"], lang))
+        await bot.send_message(referrer_id, text)
+    except Exception:
+        logger.info("referral notice to %s not delivered", referrer_id)
+
+
+def _schedule_referral_notice(bot: Bot, referrer_id: int) -> None:
+    task = asyncio.create_task(_notify_referrer(bot, referrer_id))
     _notify_tasks.add(task)
     task.add_done_callback(_notify_tasks.discard)
 
@@ -843,13 +942,14 @@ class _AdminNoticeMiddleware(BaseMiddleware):
         # on language selection, not overwritten by the Telegram locale.
         status = db.register_user(user.id, username=user.username,
                                   first_name=user.first_name)
+        bot = data.get("bot") or getattr(event, "bot", None)
         if status == "new" and isinstance(event, Message):
             referrer = _parse_referral(event.text)
-            if referrer:
-                db.set_referrer(user.id, referrer)
+            if referrer and db.set_referrer(user.id, referrer) \
+                    and bot is not None:
+                _schedule_referral_notice(bot, referrer)
         if status is None:
             return
-        bot = data.get("bot") or getattr(event, "bot", None)
         if bot is not None:
             _schedule_admin_notice(bot, status, user)
 
@@ -917,7 +1017,7 @@ def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
     if top_kind:
         kind_label = "صدا 🎵" if top_kind[0] == "audio" else "ویدیو 🎬"
         lines.append(f"⭐ محبوب‌ترین نوع: {kind_label} ({top_kind[1]} بار)")
-    lines.append(f"🌙 سقف روزانه هر کاربر: {_daily_file_limit()} فایل • "
+    lines.append(f"🌙 سقف پایه‌ی روزانه هر کاربر: {_daily_file_limit()} فایل • "
                  f"{_format_size(_daily_size_limit_bytes(), 'fa')}")
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
@@ -943,9 +1043,10 @@ def _admin_stats_view() -> tuple[str, InlineKeyboardMarkup]:
         f"{_format_size(stats.get('bytes_total', 0), 'fa')}",
         f"🗄 ورودی‌های کش: {stats['cache_entries']}",
         "",
-        f"🌙 سقف روزانه فعلی: {file_limit} فایل • {size_mb} مگابایت "
+        f"🌙 سقف پایه‌ی روزانه فعلی: {file_limit} فایل • {size_mb} مگابایت "
         "برای هر کاربر",
-        "(ادمین‌ها از سقف معاف‌اند؛ روز بر اساس ساعت برلین محاسبه می‌شود)",
+        "(ادمین‌ها از سقف معاف‌اند؛ پاداش دعوت روی همین سقف پایه اضافه "
+        "می‌شود؛ روز بر اساس ساعت برلین محاسبه می‌شود)",
         "",
         "تغییر سقف تعداد فایل:",
     ]
@@ -1034,15 +1135,22 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
         lines.append(
             f"📥 دانلود کل: {stats['total_downloads']} فایل • "
             f"{_format_size(stats.get('total_bytes', 0), 'fa')}")
+        limits = _effective_limits(
+            user_id, friends=stats.get("referral_count", 0))
         lines.append(
             f"☀️ امروز: {stats['today_downloads']} از "
-            f"{_daily_file_limit()} فایل • "
+            f"{limits['file_limit']} فایل • "
             f"{_format_size(stats.get('today_bytes', 0), 'fa')} از "
-            f"{_format_size(_daily_size_limit_bytes(), 'fa')}")
+            f"{_format_size(limits['size_limit_bytes'], 'fa')}")
         lines.append(f"🎁 دوستان دعوت‌شده: "
                      f"{stats.get('referral_count', 0)}"
                      + (f" • دعوت‌کننده: {stats['referred_by']}"
                         if stats.get("referred_by") else ""))
+        lines.append(
+            f"🏆 سطح پاداش دعوت: {limits['level']} "
+            f"(+{limits['bonus_files']} فایل • +{limits['bonus_mb']} مگ) • "
+            f"سقف مؤثر روزانه: {limits['file_limit']} فایل • "
+            f"{limits['size_limit_mb']} مگابایت")
     lines.append("")
     buttons = []
     if total == 0:
