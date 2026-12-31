@@ -94,6 +94,41 @@ async def extract_metadata(settings: Settings, url: str) -> dict | None:
     return await asyncio.to_thread(_extract_metadata_sync, settings, url)
 
 
+def _extract_channel_sync(settings: Settings, url: str,
+                          playlist_end: int = 15) -> dict | None:
+    """Resolve a channel/video URL to channel info, without downloading.
+
+    extract_flat keeps this light: a channel page yields its channel_id
+    and title plus the newest video entries; a single video yields the
+    channel it belongs to. Used for admin YouTube subscriptions.
+    """
+    for attempt, clients in enumerate(_PLAYER_CLIENT_ATTEMPTS):
+        if attempt:
+            time.sleep(2 * attempt)
+        opts = {
+            **_base_opts(settings, clients),
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "playlistend": playlist_end,
+            "noplaylist": False,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            try:
+                info = ydl.extract_info(url, download=False)
+            except Exception:
+                continue
+        if info and (info.get("channel_id")
+                     or str(info.get("id") or "").startswith("UC")):
+            return info
+    return None
+
+
+async def extract_channel_info(settings: Settings, url: str,
+                               playlist_end: int = 15) -> dict | None:
+    return await asyncio.to_thread(
+        _extract_channel_sync, settings, url, playlist_end)
+
+
 def build_caption(info: dict | None, url: str, quality: int) -> str:
     if not info:
         return f"Source: {url}\nQuality: {quality}"

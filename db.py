@@ -100,6 +100,25 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id            INTEGER NOT NULL,
+    channel_id          TEXT NOT NULL,
+    channel_title       TEXT,
+    channel_url         TEXT,
+    kind                TEXT NOT NULL DEFAULT 'video',
+    quality             INTEGER NOT NULL DEFAULT 720,
+    last_video_id       TEXT,
+    last_video_title    TEXT,
+    last_video_published TEXT,
+    fail_video_id       TEXT,
+    fail_count          INTEGER NOT NULL DEFAULT 0,
+    last_checked_at     TEXT,
+    created_at          TEXT NOT NULL,
+    UNIQUE(admin_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_admin
+    ON subscriptions(admin_id);
 """
 
 
@@ -589,6 +608,117 @@ class Database:
                            if top_quality else None,
             "top_kind": (top_kind["kind"], top_kind["n"]) if top_kind else None,
         }
+
+    # -- YouTube channel subscriptions (admins only) ------------------------
+    # Each admin subscribes to channels independently; new uploads are
+    # delivered only to that admin. last_video_id is the newest video
+    # already accounted for (set to the channel's latest video at
+    # subscribe time, so old videos are never flooded). fail_* tracks
+    # consecutive delivery failures for one video so it can be skipped
+    # after a few attempts instead of retrying forever.
+    def add_subscription(self, admin_id: int, channel_id: str, *,
+                         channel_title: str | None = None,
+                         channel_url: str | None = None,
+                         kind: str = "video", quality: int = 720,
+                         last_video_id: str | None = None,
+                         last_video_title: str | None = None,
+                         last_video_published: str | None = None,
+                         ) -> int | None:
+        """Create a subscription; None when this admin already has it."""
+        now = _now()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO subscriptions(
+                    admin_id, channel_id, channel_title, channel_url,
+                    kind, quality, last_video_id, last_video_title,
+                    last_video_published, last_checked_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (admin_id, channel_id, channel_title, channel_url,
+                 kind, int(quality), last_video_id, last_video_title,
+                 last_video_published, now, now),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid) if cur.rowcount else None
+
+    def list_subscriptions(self, admin_id: int) -> list[dict]:
+        """One admin's subscriptions (never anyone else's)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM subscriptions WHERE admin_id=? "
+                "ORDER BY created_at, id", (admin_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_subscriptions(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM subscriptions ORDER BY admin_id, created_at, id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_subscription(self, subscription_id: int,
+                         admin_id: int | None = None) -> dict | None:
+        with self._lock:
+            if admin_id is None:
+                row = self._conn.execute(
+                    "SELECT * FROM subscriptions WHERE id=?",
+                    (subscription_id,)).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM subscriptions WHERE id=? AND admin_id=?",
+                    (subscription_id, admin_id)).fetchone()
+        return dict(row) if row else None
+
+    def delete_subscription(self, subscription_id: int,
+                            admin_id: int) -> bool:
+        """Delete a subscription; only its owner admin can."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM subscriptions WHERE id=? AND admin_id=?",
+                (subscription_id, admin_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def subscription_touch_checked(self, subscription_id: int,
+                                   when: str | None = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE subscriptions SET last_checked_at=? WHERE id=?",
+                (when or _now(), subscription_id))
+            self._conn.commit()
+
+    def subscription_advance(self, subscription_id: int, video_id: str,
+                             title: str | None = None,
+                             published: str | None = None) -> None:
+        """Mark a video as accounted for (delivered or skipped)."""
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE subscriptions SET last_video_id=?,
+                    last_video_title=COALESCE(?, last_video_title),
+                    last_video_published=COALESCE(?, last_video_published),
+                    fail_video_id=NULL, fail_count=0
+                WHERE id=?
+                """,
+                (video_id, title, published, subscription_id))
+            self._conn.commit()
+
+    def subscription_record_failure(self, subscription_id: int,
+                                    video_id: str) -> int:
+        """Count one more failed delivery attempt for this video."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT fail_video_id, fail_count FROM subscriptions "
+                "WHERE id=?", (subscription_id,)).fetchone()
+            if row is None:
+                return 0
+            count = int(row[1] or 0) + 1 if row[0] == video_id else 1
+            self._conn.execute(
+                "UPDATE subscriptions SET fail_video_id=?, fail_count=? "
+                "WHERE id=?", (video_id, count, subscription_id))
+            self._conn.commit()
+            return count
 
     # -- one-time / repeatable legacy migration ---------------------------
     def migrate_legacy(self, cache_dir: Path | None = None) -> dict:

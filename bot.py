@@ -58,6 +58,11 @@ from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
 from notify import admin_user_notice, notify_admins
 from progress import format_bytes, format_duration, local_number, render_status
+from subscriptions import (
+    check_subscriptions,
+    resolve_channel,
+    subscriptions_loop,
+)
 from userbot import upload_to_channel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -683,6 +688,7 @@ def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
         [InlineKeyboardButton(text="📊 آمار و سقف روزانه", callback_data="adm_stats")],
         [InlineKeyboardButton(text="👑 مدیریت ادمین‌ها", callback_data="adm_admins")],
+        [InlineKeyboardButton(text="📺 کانال‌های یوتیوب من", callback_data="adm_subs")],
         [InlineKeyboardButton(text="🗄️ پشتیبان‌گیری الان", callback_data="adm_backup")],
     ])
     return "\n".join(lines), keyboard
@@ -902,11 +908,13 @@ async def on_admin_callback(query: CallbackQuery) -> None:
     await query.answer()
     if action == "adm_home":
         _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
+        _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
         await _admin_edit(query, _admin_home_view())
     elif action == "adm_admins":
         _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
         await _admin_edit(query, _admin_admins_view())
     elif action == "adm_admin_add":
+        _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
         _AWAITING_ADMIN_ID[query.from_user.id] = time.time() + _AWAITING_ADMIN_TTL
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
@@ -950,6 +958,40 @@ async def on_admin_callback(query: CallbackQuery) -> None:
             logger.exception("manual backup failed")
             notice = "😕 پشتیبان‌گیری ناموفق بود."
         await _admin_edit(query, _admin_home_view(notice))
+    elif action == "adm_subs":
+        _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
+        await _admin_edit(query, _admin_subs_view(query.from_user.id))
+    elif action == "adm_sub_add":
+        _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
+        _AWAITING_SUB_CHANNEL[query.from_user.id] = (
+            time.time() + _AWAITING_SUB_TTL)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_subs")],
+        ])
+        await _admin_edit(query, (
+            "➕ افزودن کانال یوتیوب\n\n"
+            "لینک کانال، @هندل کانال، یا لینک یکی از ویدیوهایش را "
+            "در پیام بعدی بفرست.\n"
+            "بعد کیفیت را انتخاب می‌کنی و از آن به بعد هر ویدیوی "
+            "جدید کانال خودکار برایت ارسال می‌شود.",
+            keyboard))
+    elif action == "adm_sub_q" and len(parts) == 2:
+        await _admin_sub_quality_choice(query, parts[1])
+    elif action == "adm_sub_del" and len(parts) == 2 and parts[1].isdigit():
+        sub = db.get_subscription(int(parts[1]), query.from_user.id)
+        if sub is None:
+            await _admin_edit(query, _admin_subs_view(
+                query.from_user.id, "ℹ️ این اشتراک دیگر وجود ندارد."))
+        else:
+            await _admin_edit(query, _admin_sub_delete_confirm_view(sub))
+    elif action == "adm_sub_del_yes" and len(parts) == 2 and parts[1].isdigit():
+        deleted = db.delete_subscription(int(parts[1]), query.from_user.id)
+        notice = ("🗑️ اشتراک حذف شد؛ دیگر ویدیویی از این کانال "
+                  "ارسال نمی‌شود." if deleted
+                  else "ℹ️ این اشتراک دیگر وجود ندارد.")
+        await _admin_edit(query, _admin_subs_view(query.from_user.id, notice))
+    elif action == "adm_sub_check":
+        await _admin_sub_check_now(query)
     elif action == "adm_stats":
         await _admin_edit(query, _admin_stats_view())
     elif action == "adm_limit" and len(parts) == 2 and parts[1].isdigit():
@@ -1055,6 +1097,287 @@ async def receive_new_admin_id(message: Message) -> None:
         notice = f"✅ {_admin_display(new_id)} به ادمین‌ها اضافه شد."
     text_out, keyboard = _admin_admins_view(notice)
     await message.reply(text_out, reply_markup=keyboard)
+
+
+# -- YouTube channel subscriptions (admins only) ------------------------------
+# Each admin subscribes independently; new uploads are checked every
+# 15 minutes (subscriptions.py) and delivered only to that admin,
+# through the same cache/delivery path as manual downloads. Automatic
+# deliveries never check the daily limit: admins are exempt anyway,
+# and this path deliberately does not call _limit_reached.
+
+_SUB_QUALITIES = (360, 480, 720, 1080)
+_SUB_AUDIO_KBPS = 128
+# Admins waiting to send a channel link/handle: user_id -> expiry.
+_AWAITING_SUB_CHANNEL: dict[int, float] = {}
+_AWAITING_SUB_TTL = 600  # seconds
+# Resolved channels waiting for a quality choice: user_id -> draft.
+_SUB_DRAFTS: dict[int, dict] = {}
+
+
+def _sub_quality_label(sub: dict) -> str:
+    if sub.get("kind") == "audio":
+        return f"🎵 فقط صدا {sub['quality']} kbps"
+    return _quality_label("fa", int(sub["quality"]))
+
+
+def _admin_subs_view(admin_id: int, notice: str = ""):
+    subs = db.list_subscriptions(admin_id)
+    lines = ["📺 کانال‌های یوتیوب من", ""]
+    if notice:
+        lines += [notice, ""]
+    buttons = []
+    if not subs:
+        lines.append(
+            "هنوز کانالی اضافه نکرده‌ای.\n"
+            "کانال یوتیوب موردعلاقه‌ات را اضافه کن تا هر ویدیوی جدیدش "
+            "خودکار با کیفیت انتخابی‌ات برایت ارسال شود؛ "
+            "دیگر لازم نیست لینک ویدیو را بفرستی.")
+    for sub in subs:
+        lines.append(f"📺 {sub.get('channel_title') or sub['channel_id']}")
+        lines.append(f"   کیفیت: {_sub_quality_label(sub)}")
+        last_title = sub.get("last_video_title")
+        lines.append(f"   آخرین ویدیوی ارسال‌شده: {last_title or '—'}")
+        if sub.get("last_checked_at"):
+            lines.append(
+                f"   آخرین بررسی: {str(sub['last_checked_at'])[:16]} (UTC)")
+        buttons.append([InlineKeyboardButton(
+            text=f"🗑 حذف {sub.get('channel_title') or sub['channel_id']}",
+            callback_data=f"adm_sub_del|{sub['id']}")])
+    if subs:
+        lines += ["", "کانال‌ها هر ۱۵ دقیقه بررسی می‌شوند و ویدیوهای "
+                      "جدید خودکار برایت ارسال می‌شوند."]
+    buttons.append([InlineKeyboardButton(
+        text="➕ افزودن کانال", callback_data="adm_sub_add")])
+    if subs:
+        buttons.append([InlineKeyboardButton(
+            text="🔄 بررسی الان", callback_data="adm_sub_check")])
+    buttons.append([InlineKeyboardButton(
+        text="⬅️ بازگشت", callback_data="adm_home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _admin_sub_delete_confirm_view(sub: dict):
+    text = (f"⚠️ اشتراک کانال «{sub.get('channel_title') or sub['channel_id']}» "
+            "حذف شود؟\nدیگر ویدیوهای جدید این کانال برایت ارسال نمی‌شوند.")
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ بله، حذف کن",
+                              callback_data=f"adm_sub_del_yes|{sub['id']}")],
+        [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_subs")],
+    ])
+    return text, keyboard
+
+
+def _sub_quality_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(
+        text=_quality_label("fa", quality),
+        callback_data=f"adm_sub_q|{quality}")] for quality in _SUB_QUALITIES]
+    rows.append([InlineKeyboardButton(
+        text=f"🎵 فقط صدا {_SUB_AUDIO_KBPS} kbps",
+        callback_data=f"adm_sub_q|audio{_SUB_AUDIO_KBPS}")])
+    rows.append([InlineKeyboardButton(
+        text="❌ انصراف", callback_data="adm_subs")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _awaiting_sub_channel(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    expiry = _AWAITING_SUB_CHANNEL.get(user_id)
+    if expiry is None:
+        return False
+    if time.time() > expiry:
+        _AWAITING_SUB_CHANNEL.pop(user_id, None)
+        return False
+    return True
+
+
+@router.message(lambda m: bool(m.text) and not m.text.startswith("/")
+                and _awaiting_sub_channel(
+                    m.from_user.id if m.from_user else None))
+async def receive_sub_channel(message: Message) -> None:
+    """Next message from an admin who tapped «افزودن کانال»."""
+    user = message.from_user
+    if user is None or not _is_admin(user.id):
+        _AWAITING_SUB_CHANNEL.pop(user.id if user else 0, None)
+        return
+    status = await message.reply("🔎 در حال پیدا کردن کانال…")
+    try:
+        resolved = await resolve_channel(settings, message.text or "")
+    except Exception:
+        logger.exception("subscription channel resolve failed")
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_subs")],
+        ])
+        await _edit_safe(
+            status,
+            "😕 این کانال پیدا نشد. لینک کانال، @هندل یا لینک یکی از "
+            "ویدیوهایش را دوباره بفرست یا انصراف را بزن.")
+        try:
+            await status.edit_reply_markup(reply_markup=keyboard)
+        except TelegramBadRequest:
+            pass
+        return  # still waiting for a corrected input
+    _AWAITING_SUB_CHANNEL.pop(user.id, None)
+    existing = {s["channel_id"] for s in db.list_subscriptions(user.id)}
+    if resolved["channel_id"] in existing:
+        text, keyboard = _admin_subs_view(
+            user.id,
+            f"ℹ️ کانال «{resolved['channel_title']}» از قبل در "
+            "اشتراک‌هایت هست.")
+        try:
+            await status.edit_text(text, reply_markup=keyboard)
+        except TelegramBadRequest:
+            await message.reply(text, reply_markup=keyboard)
+        return
+    _SUB_DRAFTS[user.id] = {**resolved,
+                            "expires": time.time() + _AWAITING_SUB_TTL}
+    latest = resolved.get("latest")
+    lines = [f"📺 کانال «{resolved['channel_title']}» پیدا شد.", ""]
+    if latest:
+        lines.append(f"آخرین ویدیوی فعلی: {latest.get('title') or '—'}")
+    lines += [
+        "فقط ویدیوهایی که از این به بعد منتشر شوند ارسال می‌شوند؛ "
+        "ویدیوهای قدیمی ارسال نمی‌شوند.",
+        "",
+        "با چه کیفیتی برایت ارسال شود؟",
+    ]
+    try:
+        await status.edit_text("\n".join(lines),
+                               reply_markup=_sub_quality_keyboard())
+    except TelegramBadRequest:
+        await message.reply("\n".join(lines),
+                            reply_markup=_sub_quality_keyboard())
+
+
+async def _admin_sub_quality_choice(query: CallbackQuery,
+                                    choice: str) -> None:
+    draft = _SUB_DRAFTS.pop(query.from_user.id, None)
+    if draft is None or time.time() > draft.get("expires", 0):
+        await _admin_edit(query, _admin_subs_view(
+            query.from_user.id,
+            "ℹ️ این درخواست منقضی شده؛ کانال را دوباره اضافه کن."))
+        return
+    if choice == f"audio{_SUB_AUDIO_KBPS}":
+        kind, quality = "audio", _SUB_AUDIO_KBPS
+    elif choice.isdigit() and int(choice) in _SUB_QUALITIES:
+        kind, quality = "video", int(choice)
+    else:
+        await _admin_edit(query, _admin_subs_view(
+            query.from_user.id, "⚠️ کیفیت معتبر نیست."))
+        return
+    latest = draft.get("latest") or {}
+    sub_id = db.add_subscription(
+        query.from_user.id, draft["channel_id"],
+        channel_title=draft["channel_title"],
+        channel_url=draft["channel_url"], kind=kind, quality=quality,
+        last_video_id=latest.get("video_id"),
+        last_video_title=latest.get("title"),
+        last_video_published=latest.get("published"))
+    if sub_id is None:
+        notice = (f"ℹ️ کانال «{draft['channel_title']}» از قبل در "
+                  "اشتراک‌هایت هست.")
+    else:
+        label = (f"🎵 فقط صدا {quality} kbps" if kind == "audio"
+                 else _quality_label("fa", quality))
+        notice = (f"✅ اشتراک کانال «{draft['channel_title']}» با کیفیت "
+                  f"{label} فعال شد.\n"
+                  "هر ۱۵ دقیقه بررسی می‌شود و فقط ویدیوهای جدید از "
+                  "این به بعد برایت ارسال می‌شوند؛ ویدیوهای قبلی "
+                  "ارسال نمی‌شوند.")
+    await _admin_edit(query, _admin_subs_view(query.from_user.id, notice))
+
+
+async def _deliver_subscription_video(bot: Bot, sub: dict,
+                                      entry: dict) -> None:
+    """Download one new upload and deliver it to the subscribed admin.
+
+    Same path as a manual download (cache, cache channels,
+    copy_message, history, no local file kept). Raises on failure so
+    the subscription checker can retry on the next round. The daily
+    limit is not consulted: only admins have subscriptions and admins
+    are exempt.
+    """
+    admin_id = int(sub["admin_id"])
+    if not _is_admin(admin_id):
+        raise RuntimeError("subscriber is no longer an admin")
+    video_id = entry["video_id"]
+    url = entry.get("url") or f"https://www.youtube.com/watch?v={video_id}"
+    kind = sub.get("kind") or "video"
+    requested = int(sub["quality"])
+    lang = languages.get(admin_id) or "fa"
+    info = await extract_metadata(settings, url)
+    if info is None:
+        raise RuntimeError(f"metadata unavailable for {video_id}")
+    if kind == "audio":
+        effective = requested
+    else:
+        available = _available_qualities(info)
+        at_or_below = [q for q in available if 0 < q <= requested]
+        if at_or_below:
+            effective = max(at_or_below)
+        elif available and available != [0]:
+            effective = min(available)  # nothing lower: smallest exists
+        else:
+            effective = 0  # best available
+    slim_info = {
+        key: info.get(key)
+        for key in ("title", "duration", "uploader", "channel", "artist",
+                    "track", "upload_date", "timestamp", "description")
+    }
+    slim_info.setdefault("title", entry.get("title"))
+    slim_info["formats"] = [
+        {k: f.get(k) for k in ("width", "height", "filesize",
+                               "filesize_approx")}
+        for f in (info.get("formats") or [])
+    ]
+    pending[video_id] = {"url": url, "source": "youtube",
+                         "info": slim_info,
+                         "qualities": _available_qualities(info)}
+    _save_pending(pending)
+    channel_title = sub.get("channel_title") or sub["channel_id"]
+    title = info.get("title") or entry.get("title") or video_id
+    await bot.send_message(
+        admin_id, f"📺 ویدیوی جدید از کانال {channel_title}\n🎬 {title}")
+    stages = (("info", "download", "convert", "upload", "send")
+              if kind == "audio" else None)
+    status = await bot.send_message(
+        admin_id, render_status(title, "info", lang=lang, stages=stages))
+    await _background_download(bot, admin_id, video_id, effective, status,
+                               lang, kind=kind, raise_on_error=True)
+
+
+async def _admin_sub_check_now(query: CallbackQuery) -> None:
+    """«🔄 بررسی الان»: force-check this admin's subscriptions now."""
+    admin_id = query.from_user.id
+    if not db.list_subscriptions(admin_id):
+        await _admin_edit(query, _admin_subs_view(admin_id))
+        return
+    await _admin_edit(query, (
+        "🔄 در حال بررسی کانال‌هایت…\n"
+        "اگر ویدیوی جدیدی باشد همین حالا دانلود و ارسال می‌شود.",
+        InlineKeyboardMarkup(inline_keyboard=[])))
+    try:
+        summary = await check_subscriptions(
+            db, settings,
+            deliver=lambda sub, entry: _deliver_subscription_video(
+                query.bot, sub, entry),
+            is_admin=_is_admin,
+            notify=lambda uid, text: query.bot.send_message(uid, text),
+            only_admin_id=admin_id, force=True)
+    except Exception:
+        logger.exception("manual subscription check failed")
+        summary = None
+    if summary is None:
+        notice = "😕 بررسی ناموفق بود؛ در بررسی خودکار بعدی دوباره تلاش می‌شود."
+    elif summary["sent"]:
+        notice = f"✅ بررسی تمام شد: {summary['sent']} ویدیوی جدید ارسال شد."
+    elif summary["errors"] or summary["failed"]:
+        notice = ("⚠️ بررسی انجام شد ولی بعضی ویدیوها ارسال نشدند؛ "
+                  "در بررسی بعدی دوباره تلاش می‌شود.")
+    else:
+        notice = "✅ بررسی تمام شد: ویدیوی جدیدی نبود."
+    await _admin_edit(query, _admin_subs_view(admin_id, notice))
 
 
 OWNER_TELEGRAM_IDS = {647462399, 8172765210}  # SalmaN's accounts (@HugTheWorId, @Sackgasse)
@@ -1485,8 +1808,12 @@ async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
 
 async def _background_download(bot: Bot, user_id: int, media_id: str, quality: int,
                                status: Message, lang: str,
-                               kind: str = "video") -> None:
+                               kind: str = "video",
+                               raise_on_error: bool = False) -> bool:
     # quality is the video height for kind="video", kbps for kind="audio".
+    # Returns True once delivered. With raise_on_error (automatic
+    # subscription delivery) failures propagate so the caller can retry
+    # later instead of marking the video as sent.
     cache_quality: int | str = audio_cache_key(quality) if kind == "audio" else quality
     request = pending.get(media_id) or {}
     url = request.get("url") or f"https://www.youtube.com/watch?v={media_id}"
@@ -1515,7 +1842,7 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                           ids={"file_id": entry.get("file_id"),
                                "channel_id": entry.get("channel_id"),
                                "channel_msg_id": entry.get("channel_msg_id")})
-            return
+            return True
         if entry.get("channel_msg_id"):
             channel_id = entry.get("channel_id") or settings.down_channel
             if isinstance(channel_id, str) and channel_id.lstrip("-").isdigit():
@@ -1532,7 +1859,7 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                               ids={"file_id": entry.get("file_id"),
                                    "channel_id": int(channel_id),
                                    "channel_msg_id": int(entry["channel_msg_id"])})
-                return
+                return True
             except TelegramBadRequest:
                 pass
 
@@ -1572,10 +1899,14 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
         await _finish(bot, user_id, media_id, cache_quality, status, lang,
                       kind=kind, title=title, source_url=url, ids=ids,
                       meta=meta, performer=performer)
+        return True
     except Exception as exc:  # noqa: BLE001 - report to user, log details
         logger.exception("download failed for %s@%s", media_id, cache_quality)
         _delete_local(path)
         await _edit_safe(status, _friendly_error(source, str(exc), lang))
+        if raise_on_error:
+            raise
+        return False
 
 
 @router.callback_query(lambda c: bool(c.data) and c.data.startswith("again|"))
@@ -1736,10 +2067,19 @@ async def main() -> None:
     # Weekly database backup to the admins; checks at startup (the very
     # first backup goes out immediately) and then hourly.
     backup_task = asyncio.create_task(backup_loop(bot, db, _admin_ids))
+    # Admin YouTube subscriptions: due channels are checked every
+    # 15 minutes and new uploads delivered to the subscribed admin.
+    subs_task = asyncio.create_task(subscriptions_loop(
+        db, settings,
+        deliver=lambda sub, entry: _deliver_subscription_video(
+            bot, sub, entry),
+        is_admin=_is_admin,
+        notify=lambda uid, text: bot.send_message(uid, text)))
     try:
         await build_dispatcher().start_polling(bot)
     finally:
         backup_task.cancel()
+        subs_task.cancel()
 
 
 if __name__ == "__main__":
