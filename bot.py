@@ -35,9 +35,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
     Message,
-    ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
 
@@ -131,11 +129,33 @@ def _main_keyboard(lang: str, user_id: int | None = None) -> InlineKeyboardMarku
             InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
         ],
     ]
-    # Once we have the user's phone number, never ask for it again.
-    if user_id is None or not db.get_phone(user_id):
-        rows.append([InlineKeyboardButton(text=t(lang, "share_phone_btn"),
-                                          callback_data="sharephone")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _clear_reply_keyboard(message: Message,
+                                user_id: int | None = None,
+                                force: bool = False) -> None:
+    """Remove a stale reply keyboard (the old share-phone button).
+
+    A message can carry only one reply markup, so the removal rides on a
+    throwaway message that is deleted right away; the client still drops
+    the keyboard. Done once per user (recorded in settings) so /start does
+    not flicker forever.
+    """
+    key = f"reply_kb_cleared_{user_id}" if user_id else None
+    if not force and key and db.get_setting(key):
+        return
+    try:
+        sent = await message.answer("⌨️",
+                                    reply_markup=ReplyKeyboardRemove())
+    except TelegramBadRequest:
+        return
+    if key:
+        db.set_setting(key, "1")
+    try:
+        await sent.delete()
+    except TelegramBadRequest:
+        pass
 
 
 def _language_keyboard() -> InlineKeyboardMarkup:
@@ -144,7 +164,12 @@ def _language_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_welcome(message: Message, lang: str) -> None:
+async def _send_welcome(message: Message, lang: str,
+                        user_id: int | None = None) -> None:
+    await _clear_reply_keyboard(
+        message,
+        user_id if user_id is not None
+        else (message.from_user.id if message.from_user else None))
     if WELCOME_PHOTO.exists():
         await message.answer_photo(
             FSInputFile(WELCOME_PHOTO), caption=t(lang, "welcome"),
@@ -193,7 +218,7 @@ async def on_language_choice(query: CallbackQuery) -> None:
         await query.message.delete()
     except TelegramBadRequest:
         pass
-    await _send_welcome(query.message, lang)
+    await _send_welcome(query.message, lang, query.from_user.id)
     url = _awaiting_link.pop(query.from_user.id, None)
     if url:
         await _process_link(query.message, url, lang)
@@ -202,6 +227,8 @@ async def on_language_choice(query: CallbackQuery) -> None:
 @router.message(Command("help"))
 async def help_cmd(message: Message) -> None:
     lang = _user_lang(message.from_user)
+    await _clear_reply_keyboard(
+        message, message.from_user.id if message.from_user else None)
     await message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None))
 
 
@@ -210,22 +237,25 @@ async def on_help(query: CallbackQuery) -> None:
     await query.answer()
     if query.message:
         lang = _user_lang(query.from_user)
+        await _clear_reply_keyboard(query.message, query.from_user.id)
         await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang, query.from_user.id))
 
 
 @router.callback_query(lambda c: c.data == "sharephone")
 async def on_share_phone(query: CallbackQuery) -> None:
+    # The share-phone button is gone; this only cleans up old messages that
+    # still carry it: refresh their keyboard and drop any reply keyboard.
     await query.answer()
     if query.message is None:
         return
     lang = _user_lang(query.from_user)
-    # request_contact only works on a reply keyboard, not inline buttons.
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=t(lang, "share_phone_btn"),
-                                  request_contact=True)]],
-        resize_keyboard=True, one_time_keyboard=True)
-    await query.message.reply(t(lang, "share_phone_prompt"),
-                              reply_markup=keyboard)
+    try:
+        await query.message.edit_reply_markup(
+            reply_markup=_main_keyboard(lang, query.from_user.id))
+    except TelegramBadRequest:
+        pass
+    await _clear_reply_keyboard(query.message, query.from_user.id,
+                                force=True)
 
 
 @router.message(lambda m: m.contact is not None)
@@ -1541,12 +1571,15 @@ async def catch_link(message: Message) -> None:
 
 async def _process_link(message: Message, url: str, lang: str) -> None:
     if message.from_user and _limit_reached(message.from_user.id):
-        await message.reply(_limit_message(lang))
+        await message.reply(_limit_message(lang),
+                            reply_markup=ReplyKeyboardRemove())
         return
     source = detect_source(url)
     media_id = make_media_id(url, source)
+    # ReplyKeyboardRemove also drops the old share-phone reply keyboard.
     status = await message.reply(
-        t(lang, "fetching_info", source=source_label(lang, source)))
+        t(lang, "fetching_info", source=source_label(lang, source)),
+        reply_markup=ReplyKeyboardRemove())
     info = await extract_metadata(settings, url)
     if info is None:
         await _edit_safe(status, _friendly_error(source, "metadata", lang))
