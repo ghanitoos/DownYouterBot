@@ -52,12 +52,17 @@ class Settings:
             int(part) for part in (_env("ADMIN_IDS", "") or "").split(",") if part.strip().isdigit()
         }
     )
-    # Max successful deliveries per user per day (Europe/Berlin);
-    # admins are exempt. Admins can override it in the /admin panel
+    # Daily limits per user (Europe/Berlin): at most this many files
+    # and this many megabytes per day, whichever is reached first.
+    # Admins are exempt. Admins can override both in the /admin panel
     # (stored in the settings table of data/bot.db).
-    daily_limit: int = field(
-        default_factory=lambda: int(_env("DAILY_LIMIT", "10") or "10")
-        if (_env("DAILY_LIMIT", "10") or "10").isdigit() else 10
+    daily_file_limit: int = field(
+        default_factory=lambda: int(_env("DAILY_FILE_LIMIT", "4") or "4")
+        if (_env("DAILY_FILE_LIMIT", "4") or "4").isdigit() else 4
+    )
+    daily_size_limit_mb: int = field(
+        default_factory=lambda: int(_env("DAILY_SIZE_LIMIT_MB", "500") or "500")
+        if (_env("DAILY_SIZE_LIMIT_MB", "500") or "500").isdigit() else 500
     )
     max_filesize: int = 49_000_000  # stay under Telegram bot upload limit (~50MB)
 

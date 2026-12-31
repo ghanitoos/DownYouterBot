@@ -20,6 +20,7 @@ import logging
 import re
 import sys
 import time
+from urllib.parse import quote
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,7 +56,8 @@ from downloader import (
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
 from notify import admin_user_notice, notify_admins
-from progress import format_bytes, format_duration, local_number, render_status
+from progress import (format_bytes, format_duration, local_number,
+                      progress_bar, render_status)
 from subscriptions import (
     check_subscriptions,
     resolve_channel,
@@ -123,7 +125,10 @@ def _user_lang(user) -> str:
 
 def _main_keyboard(lang: str, user_id: int | None = None) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads")],
+        [
+            InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads"),
+            InlineKeyboardButton(text=t(lang, "profile_btn"), callback_data="myprofile"),
+        ],
         [
             InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
             InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
@@ -177,6 +182,17 @@ async def _send_welcome(message: Message, lang: str,
         )
     else:
         await message.reply(t(lang, "welcome"), reply_markup=_main_keyboard(lang, message.from_user.id if message.from_user else None))
+
+
+def _parse_referral(text: str | None) -> int | None:
+    """Referrer id from a deep link: /start ref_<user_id>."""
+    if not text:
+        return None
+    parts = text.strip().split()
+    if len(parts) < 2 or not parts[0].startswith("/start"):
+        return None
+    match = re.fullmatch(r"ref_(\d+)", parts[1])
+    return int(match.group(1)) if match else None
 
 
 @router.message(Command("start"))
@@ -239,6 +255,149 @@ async def on_help(query: CallbackQuery) -> None:
         lang = _user_lang(query.from_user)
         await _clear_reply_keyboard(query.message, query.from_user.id)
         await query.message.reply(t(lang, "help"), reply_markup=_main_keyboard(lang, query.from_user.id))
+
+
+# -- user profile -------------------------------------------------------------
+# Account type, daily limits with progress, referral link, and download
+# statistics for today / all time broken down by source.
+
+def _format_size(num_bytes: int | float | None, lang: str) -> str:
+    """Readable size: MB with one decimal, KB under 1 MB, 0 as 0 MB."""
+    value = float(num_bytes or 0)
+    if value <= 0:
+        text = "0 MB"
+    elif value < 1024 * 1024:
+        text = f"{value / 1024:.1f} KB"
+    elif value < 1024 * 1024 * 1024:
+        text = f"{value / (1024 * 1024):.1f} MB"
+    else:
+        text = f"{value / (1024 * 1024 * 1024):.2f} GB"
+    return local_number(lang, text)
+
+
+def _referral_link(user_id: int) -> str:
+    return f"https://t.me/LoadingDownBot?start=ref_{user_id}"
+
+
+def _profile_view(user_id: int, lang: str,
+                  display_name_: str | None = None,
+                  username: str | None = None):
+    stats = db.profile_stats(user_id)
+    today, total = stats["today"], stats["total"]
+    admin = _is_admin(user_id)
+    file_limit = _daily_file_limit()
+    size_limit = _daily_size_limit_bytes()
+    row = db.get_user(user_id) or {}
+    name = display_name_ or row.get("first_name") or t(lang, "video")
+    uname = username or row.get("username")
+    header = f"👤 {name}" + (f" (@{uname})" if uname else "")
+    lines = [header, f"🆔 {local_number(lang, user_id)}"]
+    meta = []
+    if row.get("created_at"):
+        meta.append(t(lang, "profile_member_since",
+                      date=local_number(lang, str(row["created_at"])[:10])))
+    meta.append(t(lang, "profile_language",
+                  language=LANGUAGES.get(lang, lang)))
+    lines.append(" • ".join(meta))
+    lines += ["─" * 18,
+              t(lang, "profile_account_admin" if admin
+                else "profile_account_free")]
+    if admin:
+        lines.append(t(lang, "profile_limit_admin_line"))
+    else:
+        lines.append(t(lang, "profile_limit_line",
+                       size=_format_size(size_limit, lang),
+                       files=local_number(lang, file_limit)))
+    link = _referral_link(user_id)
+    lines.append(t(lang, "profile_referral_line", link=link))
+    lines.append(t(lang, "profile_friends_line",
+                   count=local_number(lang, stats["referrals"])))
+    lines += ["─" * 18, t(lang, "profile_today_title"), ""]
+    if admin:
+        lines.append(f"📲 {_format_size(today['bytes'], lang)}")
+        lines.append(f"📀 {local_number(lang, today['files'])} "
+                     f"{t(lang, 'profile_files_word')}")
+    else:
+        lines.append(f"📲 {_format_size(today['bytes'], lang)} / "
+                     f"{_format_size(size_limit, lang)}")
+        lines.append(progress_bar(
+            today["bytes"] / size_limit * 100 if size_limit else 100,
+            width=10))
+        lines.append(f"📀 {local_number(lang, today['files'])} / "
+                     f"{local_number(lang, file_limit)} "
+                     f"{t(lang, 'profile_files_word')}")
+        lines.append(progress_bar(
+            today["files"] / file_limit * 100 if file_limit else 100,
+            width=10))
+        lines.append(t(
+            lang, "profile_remaining",
+            files=local_number(lang, max(0, file_limit - today["files"])),
+            size=_format_size(max(0, size_limit - today["bytes"]), lang)))
+    lines.append("")
+    for bucket in ("youtube", "tiktok", "instagram", "others"):
+        lines.append(f"⚡️ {source_label(lang, bucket)}: "
+                     f"{_format_size(today['by_source'][bucket], lang)}")
+    lines += ["─" * 18, t(lang, "profile_alltime_title"), "",
+              f"📲 {_format_size(total['bytes'], lang)}",
+              f"📀 {local_number(lang, total['files'])} "
+              f"{t(lang, 'profile_files_word')}", ""]
+    for bucket in ("youtube", "tiktok", "instagram", "others"):
+        lines.append(f"⚡️ {source_label(lang, bucket)}: "
+                     f"{_format_size(total['by_source'][bucket], lang)}")
+        if bucket == "youtube":
+            lines.append(f"     📺 {t(lang, 'video')}: "
+                         f"{_format_size(total['youtube_video'], lang)}")
+            lines.append(f"     🎧 {t(lang, 'audio')}: "
+                         f"{_format_size(total['youtube_audio'], lang)}")
+    if not admin:
+        full = (today["files"] >= file_limit
+                or today["bytes"] >= size_limit)
+        near = (today["files"] >= file_limit * 0.75
+                or today["bytes"] >= size_limit * 0.75)
+        if full:
+            lines += ["", t(lang, "profile_limit_full_hint")]
+        elif near:
+            lines += ["", t(lang, "profile_limit_near_hint")]
+    share_url = ("https://t.me/share/url?url=" + quote(link, safe="")
+                 + "&text=" + quote(t(lang, "invite_text", link=link),
+                                     safe=""))
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(lang, "invite_btn"), url=share_url)],
+        [
+            InlineKeyboardButton(text=t(lang, "downloads_btn"),
+                                 callback_data="mydownloads"),
+            InlineKeyboardButton(text=t(lang, "refresh_btn"),
+                                 callback_data="myprofile"),
+        ],
+    ])
+    return "\n".join(lines), keyboard
+
+
+@router.message(Command("profile", "stats"))
+async def profile_cmd(message: Message) -> None:
+    user = message.from_user
+    if user is None:
+        return
+    lang = _user_lang(user)
+    text, keyboard = _profile_view(user.id, lang, user.first_name,
+                                   user.username)
+    await message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: c.data == "myprofile")
+async def on_my_profile(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    text, keyboard = _profile_view(query.from_user.id, lang,
+                                   query.from_user.first_name,
+                                   query.from_user.username)
+    await query.answer()
+    if query.message is None:
+        return
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            await query.message.reply(text, reply_markup=keyboard)
 
 
 @router.callback_query(lambda c: c.data == "sharephone")
@@ -579,20 +738,59 @@ def _is_admin(user_id: int | None) -> bool:
     return user_id is not None and user_id in _admin_ids()
 
 
-def _daily_limit() -> int:
-    return db.daily_limit(settings.daily_limit)
+def _daily_file_limit() -> int:
+    return db.daily_file_limit(settings.daily_file_limit)
+
+
+def _daily_size_limit_mb() -> int:
+    return db.daily_size_limit_mb(settings.daily_size_limit_mb)
+
+
+def _daily_size_limit_bytes() -> int:
+    return _daily_size_limit_mb() * 1024 * 1024
+
+
+def _limit_status(user_id: int,
+                  approx_size: int | None = None) -> str | None:
+    """Which daily limit blocks this user, if any.
+
+    Returns "files" (file count reached), "size" (byte quota reached),
+    "too_big" (this file's approximate size exceeds what is left
+    today) or None. Admins are exempt. Cache deliveries count too,
+    and deleting history items does not free quota.
+    """
+    if _is_admin(user_id):
+        return None
+    usage = db.usage_today(user_id)
+    if usage["files"] >= _daily_file_limit():
+        return "files"
+    if usage["bytes"] >= _daily_size_limit_bytes():
+        return "size"
+    if approx_size and usage["bytes"] + approx_size > \
+            _daily_size_limit_bytes():
+        return "too_big"
+    return None
 
 
 def _limit_reached(user_id: int) -> bool:
-    """20 deliveries per Europe/Berlin day; admins are exempt."""
-    if _is_admin(user_id):
-        return False
-    return db.count_downloads_today(user_id) >= _daily_limit()
+    return _limit_status(user_id) is not None
 
 
-def _limit_message(lang: str) -> str:
-    return t(lang, "daily_limit_reached",
-             limit=local_number(lang, _daily_limit()))
+def _limit_message(lang: str, user_id: int | None = None,
+                   reason: str | None = None,
+                   approx_size: int | None = None) -> str:
+    if reason == "size":
+        return t(lang, "daily_size_limit_reached",
+                 limit=_format_size(_daily_size_limit_bytes(), lang))
+    if reason == "too_big":
+        remaining = _daily_size_limit_bytes()
+        if user_id is not None:
+            remaining -= db.usage_today(user_id)["bytes"]
+        return t(lang, "daily_size_too_big",
+                 size=_format_size(approx_size or 0, lang),
+                 remaining=_format_size(max(0, remaining), lang))
+    return t(lang, "daily_file_limit_reached",
+             limit=local_number(lang, _daily_file_limit()))
 
 
 # -- admin notifications: new / blocked / returned users ---------------------
@@ -645,6 +843,10 @@ class _AdminNoticeMiddleware(BaseMiddleware):
         # on language selection, not overwritten by the Telegram locale.
         status = db.register_user(user.id, username=user.username,
                                   first_name=user.first_name)
+        if status == "new" and isinstance(event, Message):
+            referrer = _parse_referral(event.text)
+            if referrer:
+                db.set_referrer(user.id, referrer)
         if status is None:
             return
         bot = data.get("bot") or getattr(event, "bot", None)
@@ -704,8 +906,10 @@ def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
     lines += [
         f"👥 کاربران: {stats['users']}",
         f"🚫 بلاک‌کرده‌ها: {stats.get('blocked_users', 0)}",
-        f"📥 دانلود امروز: {stats['downloads_today']}",
-        f"📦 دانلود کل: {stats['downloads_total']}",
+        f"📥 دانلود امروز: {stats['downloads_today']} فایل • "
+        f"{_format_size(stats.get('bytes_today', 0), 'fa')}",
+        f"📦 دانلود کل: {stats['downloads_total']} فایل • "
+        f"{_format_size(stats.get('bytes_total', 0), 'fa')}",
         f"🗄 ورودی‌های کش: {stats['cache_entries']}",
     ]
     if top_quality:
@@ -713,7 +917,8 @@ def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
     if top_kind:
         kind_label = "صدا 🎵" if top_kind[0] == "audio" else "ویدیو 🎬"
         lines.append(f"⭐ محبوب‌ترین نوع: {kind_label} ({top_kind[1]} بار)")
-    lines.append(f"🌙 سقف روزانه هر کاربر: {_daily_limit()} دانلود")
+    lines.append(f"🌙 سقف روزانه هر کاربر: {_daily_file_limit()} فایل • "
+                 f"{_format_size(_daily_size_limit_bytes(), 'fa')}")
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👥 کاربران", callback_data="adm_users|total|0")],
         [InlineKeyboardButton(text="📊 آمار و سقف روزانه", callback_data="adm_stats")],
@@ -726,27 +931,37 @@ def _admin_home_view(notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
 
 def _admin_stats_view() -> tuple[str, InlineKeyboardMarkup]:
     stats = db.stats()
+    file_limit = _daily_file_limit()
+    size_mb = _daily_size_limit_mb()
     lines = [
         "📊 آمار کلی",
         "",
         f"👥 کاربران: {stats['users']}",
-        f"📥 دانلود امروز: {stats['downloads_today']}",
-        f"📦 دانلود کل: {stats['downloads_total']}",
+        f"📥 دانلود امروز: {stats['downloads_today']} فایل • "
+        f"{_format_size(stats.get('bytes_today', 0), 'fa')}",
+        f"📦 دانلود کل: {stats['downloads_total']} فایل • "
+        f"{_format_size(stats.get('bytes_total', 0), 'fa')}",
         f"🗄 ورودی‌های کش: {stats['cache_entries']}",
         "",
-        f"🌙 سقف روزانه فعلی: {_daily_limit()} دانلود برای هر کاربر",
+        f"🌙 سقف روزانه فعلی: {file_limit} فایل • {size_mb} مگابایت "
+        "برای هر کاربر",
         "(ادمین‌ها از سقف معاف‌اند؛ روز بر اساس ساعت برلین محاسبه می‌شود)",
         "",
-        "تغییر سقف:",
+        "تغییر سقف تعداد فایل:",
     ]
-    limit = _daily_limit()
-    options = sorted({5, 10, 20, 30, 50, 100, limit})
-    row = [InlineKeyboardButton(
-        text=f"{'✅ ' if value == limit else ''}{value}",
-        callback_data=f"adm_limit|{value}") for value in options]
+    file_options = sorted({2, 4, 10, 20, file_limit})
+    size_options = sorted({100, 500, 1000, 2000, size_mb})
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        row[i:i + 4] for i in range(0, len(row), 4)
-    ] + [[InlineKeyboardButton(text="⬅️ بازگشت", callback_data="adm_home")]])
+        [InlineKeyboardButton(
+            text=f"{'✅ ' if value == file_limit else ''}{value} فایل",
+            callback_data=f"adm_limit_files|{value}")
+         for value in file_options],
+        [InlineKeyboardButton(
+            text=f"{'✅ ' if value == size_mb else ''}{value} مگ",
+            callback_data=f"adm_limit_mb|{value}")
+         for value in size_options],
+        [InlineKeyboardButton(text="⬅️ بازگشت", callback_data="adm_home")],
+    ])
     return "\n".join(lines), keyboard
 
 
@@ -770,8 +985,12 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
         lines.append(
             f"• {_user_label(row)}{blocked}\n"
             f"   🆔 {row['user_id']} • {username} • 📱 {phone}\n"
-            f"   📥 کل: {row['total_downloads']} • امروز: {row['today_downloads']}"
-            f" • آخرین فعالیت: {str(row['last_seen_at'])[:10]}")
+            f"   📥 کل: {row['total_downloads']} فایل • "
+            f"{_format_size(row.get('total_bytes', 0), 'fa')} • "
+            f"امروز: {row['today_downloads']} فایل • "
+            f"{_format_size(row.get('today_bytes', 0), 'fa')}\n"
+            f"   🎁 دعوت‌شده‌ها: {row.get('referral_count', 0)} • "
+            f"آخرین فعالیت: {str(row['last_seen_at'])[:10]}")
         buttons.append([InlineKeyboardButton(
             text=f"{_user_label(row)} • {row['total_downloads']} دانلود",
             callback_data=f"adm_user|{row['user_id']}|0")])
@@ -812,8 +1031,18 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
         lines.append(f"🆔 آیدی: {user_id} • یوزرنیم: {username} • 📱 موبایل: {phone}")
         if stats.get("blocked_at"):
             lines.append(f"🚫 ربات را بلاک کرده است (از {str(stats['blocked_at'])[:10]})")
-        lines.append(f"📥 دانلود کل: {stats['total_downloads']} • "
-                     f"امروز: {stats['today_downloads']} از {_daily_limit()}")
+        lines.append(
+            f"📥 دانلود کل: {stats['total_downloads']} فایل • "
+            f"{_format_size(stats.get('total_bytes', 0), 'fa')}")
+        lines.append(
+            f"☀️ امروز: {stats['today_downloads']} از "
+            f"{_daily_file_limit()} فایل • "
+            f"{_format_size(stats.get('today_bytes', 0), 'fa')} از "
+            f"{_format_size(_daily_size_limit_bytes(), 'fa')}")
+        lines.append(f"🎁 دوستان دعوت‌شده: "
+                     f"{stats.get('referral_count', 0)}"
+                     + (f" • دعوت‌کننده: {stats['referred_by']}"
+                        if stats.get("referred_by") else ""))
     lines.append("")
     buttons = []
     if total == 0:
@@ -1024,8 +1253,13 @@ async def on_admin_callback(query: CallbackQuery) -> None:
         await _admin_sub_check_now(query)
     elif action == "adm_stats":
         await _admin_edit(query, _admin_stats_view())
-    elif action == "adm_limit" and len(parts) == 2 and parts[1].isdigit():
-        db.set_setting("daily_limit", parts[1])
+    elif action == "adm_limit_files" and len(parts) == 2 \
+            and parts[1].isdigit():
+        db.set_setting("daily_file_limit", parts[1])
+        await _admin_edit(query, _admin_stats_view())
+    elif action == "adm_limit_mb" and len(parts) == 2 \
+            and parts[1].isdigit():
+        db.set_setting("daily_size_limit_mb", parts[1])
         await _admin_edit(query, _admin_stats_view())
     elif action == "adm_users" and len(parts) == 3:
         page = int(parts[2]) if parts[2].isdigit() else 0
@@ -1070,8 +1304,9 @@ async def on_admin_callback(query: CallbackQuery) -> None:
         entry["performer"] = entry["performer"] or cached.get("performer")
         sent = False
         if row["file_id"]:
-            sent = await _send_cached(query.bot, query.from_user.id, entry,
-                                      cached.get("caption"), kind=row["kind"])
+            sent, _ = await _send_cached(
+                query.bot, query.from_user.id, entry,
+                cached.get("caption"), kind=row["kind"])
         if not sent and row["channel_id"] and row["channel_msg_id"]:
             try:
                 await query.bot.copy_message(
@@ -1570,10 +1805,13 @@ async def catch_link(message: Message) -> None:
 
 
 async def _process_link(message: Message, url: str, lang: str) -> None:
-    if message.from_user and _limit_reached(message.from_user.id):
-        await message.reply(_limit_message(lang),
-                            reply_markup=ReplyKeyboardRemove())
-        return
+    if message.from_user:
+        reason = _limit_status(message.from_user.id)
+        if reason:
+            await message.reply(
+                _limit_message(lang, message.from_user.id, reason),
+                reply_markup=ReplyKeyboardRemove())
+            return
     source = detect_source(url)
     media_id = make_media_id(url, source)
     # ReplyKeyboardRemove also drops the old share-phone reply keyboard.
@@ -1721,25 +1959,36 @@ def _file_id_of(message) -> str | None:
     return None
 
 
+def _file_size_of(message) -> int | None:
+    for attr in ("video", "audio", "document"):
+        media = getattr(message, attr, None)
+        if media is not None and getattr(media, "file_size", None):
+            return int(media.file_size)
+    return None
+
+
 async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None,
-                       kind: str = "video") -> bool:
+                       kind: str = "video") -> tuple[bool, int | None]:
+    """Send by file_id; returns (sent, file_size from Telegram)."""
     file_id = entry.get("file_id")
     if not file_id:
-        return False
+        return False, None
     try:
         if kind == "audio":
-            await bot.send_audio(
+            sent = await bot.send_audio(
                 chat_id=user_id, audio=file_id, caption=caption,
                 title=entry.get("title"), performer=entry.get("performer"))
         else:
-            await bot.send_video(chat_id=user_id, video=file_id, caption=caption)
-        return True
+            sent = await bot.send_video(chat_id=user_id, video=file_id,
+                                        caption=caption)
+        return True, _file_size_of(sent)
     except TelegramBadRequest:
         try:
-            await bot.send_document(chat_id=user_id, document=file_id, caption=caption)
-            return True
+            sent = await bot.send_document(chat_id=user_id,
+                                           document=file_id, caption=caption)
+            return True, _file_size_of(sent)
         except TelegramBadRequest:
-            return False
+            return False, None
 
 
 def _delete_local(path: Path | None) -> None:
@@ -1762,8 +2011,10 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                    meta: dict | None = None) -> dict:
     """Upload/send the file, store only Telegram ids, delete the local file.
 
-    Returns {"file_id":..., "channel_id":..., "channel_msg_id":...}.
+    Returns {"file_id":..., "channel_id":..., "channel_msg_id":...,
+    "size_bytes":...} with the real local file size.
     """
+    size_bytes = path.stat().st_size if path.exists() else None
     if settings.userbot_configured:
         try:
             await reporter.update("upload", percent=0, force=True)
@@ -1786,7 +2037,8 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
                 chat_id=user_id, from_chat_id=channel_id, message_id=channel_msg_id
             )
             ids = {"file_id": _file_id_of(copied), "channel_id": channel_id,
-                   "channel_msg_id": channel_msg_id}
+                   "channel_msg_id": channel_msg_id,
+                   "size_bytes": size_bytes}
             db.cache_store(media_id, quality, caption=caption, title=title,
                            performer=performer, source_url=source_url,
                            kind=kind, **(meta or {}), **ids)
@@ -1808,7 +2060,8 @@ async def _deliver(bot: Bot, user_id: int, media_id: str, quality: int | str,
     except TelegramBadRequest:
         sent = await bot.send_document(chat_id=user_id, document=FSInputFile(path), caption=caption)
     ids = {"file_id": _file_id_of(sent), "channel_id": None,
-           "channel_msg_id": None}
+           "channel_msg_id": None,
+           "size_bytes": _file_size_of(sent) or size_bytes}
     db.cache_store(media_id, quality, caption=caption, title=title,
                    performer=performer, source_url=source_url, kind=kind,
                    **(meta or {}), **ids)
@@ -1827,7 +2080,8 @@ async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
         performer=performer, **(meta or {}),
         source_url=source_url, file_id=ids.get("file_id"),
         channel_id=ids.get("channel_id"),
-        channel_msg_id=ids.get("channel_msg_id"))
+        channel_msg_id=ids.get("channel_msg_id"),
+        size_bytes=ids.get("size_bytes"))
     try:
         await status.delete()
     except TelegramBadRequest:
@@ -1866,16 +2120,24 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
         entry_meta = {k: entry.get(k) or meta.get(k)
                       for k in ("uploader", "duration", "source", "upload_date")}
         entry_performer = entry.get("performer") or performer
-        if entry.get("file_id") and await _send_cached(
-                bot, user_id, entry, caption, kind=kind):
-            await _finish(bot, user_id, media_id, cache_quality, status, lang,
-                          kind=kind, title=clean_title(entry.get("title")) or title,
-                          source_url=entry.get("source_url") or url,
-                          meta=entry_meta, performer=entry_performer,
-                          ids={"file_id": entry.get("file_id"),
-                               "channel_id": entry.get("channel_id"),
-                               "channel_msg_id": entry.get("channel_msg_id")})
-            return True
+        if entry.get("file_id"):
+            sent_cached, cached_size = await _send_cached(
+                bot, user_id, entry, caption, kind=kind)
+            if sent_cached:
+                size = entry.get("size_bytes") or cached_size
+                if size and not entry.get("size_bytes"):
+                    db.cache_store(media_id, cache_quality, kind=kind, size_bytes=size)
+                await _finish(
+                    bot, user_id, media_id, cache_quality, status, lang,
+                    kind=kind,
+                    title=clean_title(entry.get("title")) or title,
+                    source_url=entry.get("source_url") or url,
+                    meta=entry_meta, performer=entry_performer,
+                    ids={"file_id": entry.get("file_id"),
+                         "channel_id": entry.get("channel_id"),
+                         "channel_msg_id": entry.get("channel_msg_id"),
+                         "size_bytes": size})
+                return True
         if entry.get("channel_msg_id"):
             channel_id = entry.get("channel_id") or settings.down_channel
             if isinstance(channel_id, str) and channel_id.lstrip("-").isdigit():
@@ -1891,7 +2153,8 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
                               meta=entry_meta, performer=entry_performer,
                               ids={"file_id": entry.get("file_id"),
                                    "channel_id": int(channel_id),
-                                   "channel_msg_id": int(entry["channel_msg_id"])})
+                                   "channel_msg_id": int(entry["channel_msg_id"]),
+                                   "size_bytes": entry.get("size_bytes")})
                 return True
             except TelegramBadRequest:
                 pass
@@ -1955,6 +2218,29 @@ async def on_again(query: CallbackQuery) -> None:
         await _show_quality_menu(query.message, media_id, lang)
 
 
+def _approx_delivery_size(media_id: str, quality: int,
+                          kind: str = "video") -> int | None:
+    """Best size estimate before downloading: cache size, else format
+    metadata (audio: duration x bitrate)."""
+    cache_quality = audio_cache_key(quality) if kind == "audio" else quality
+    entry = db.cache_get(media_id, cache_quality) or {}
+    if entry.get("size_bytes"):
+        return int(entry["size_bytes"])
+    info = (pending.get(media_id) or {}).get("info") or {}
+    if kind == "audio":
+        duration = info.get("duration")
+        return int(duration * quality * 1000 / 8) if duration else None
+    size = _approx_size(info, quality)
+    if size:
+        return size
+    if not quality:  # best quality: largest known format
+        sizes = [f.get("filesize") or f.get("filesize_approx")
+                 for f in info.get("formats") or []]
+        sizes = [int(x) for x in sizes if x]
+        return max(sizes) if sizes else None
+    return None
+
+
 @router.callback_query(lambda c: bool(c.data) and c.data.startswith("dl|"))
 async def on_quality_choice(query: CallbackQuery) -> None:
     try:
@@ -1964,8 +2250,12 @@ async def on_quality_choice(query: CallbackQuery) -> None:
         await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
         return
     lang = _user_lang(query.from_user)
-    if _limit_reached(query.from_user.id):
-        await query.answer(_limit_message(lang), show_alert=True)
+    approx = _approx_delivery_size(media_id, quality)
+    reason = _limit_status(query.from_user.id, approx)
+    if reason:
+        await query.answer(
+            _limit_message(lang, query.from_user.id, reason, approx),
+            show_alert=True)
         return
     await query.answer()
     if query.message is None:
@@ -2009,8 +2299,12 @@ async def on_audio_choice(query: CallbackQuery) -> None:
         await query.answer(t(_user_lang(query.from_user), "invalid_request"), show_alert=True)
         return
     lang = _user_lang(query.from_user)
-    if _limit_reached(query.from_user.id):
-        await query.answer(_limit_message(lang), show_alert=True)
+    approx = _approx_delivery_size(media_id, kbps, kind="audio")
+    reason = _limit_status(query.from_user.id, approx)
+    if reason:
+        await query.answer(
+            _limit_message(lang, query.from_user.id, reason, approx),
+            show_alert=True)
         return
     await query.answer()
     if query.message is None:
@@ -2072,8 +2366,10 @@ async def _register_commands(bot: Bot) -> None:
         commands = [
             BotCommand(command="start", description=t(lang, "cmd_start")),
             BotCommand(command="downloads", description=t(lang, "cmd_downloads")),
+            BotCommand(command="profile", description=t(lang, "cmd_profile")),
             BotCommand(command="language", description=t(lang, "cmd_language")),
             BotCommand(command="help", description=t(lang, "cmd_help")),
+            BotCommand(command="admin", description=t(lang, "cmd_admin")),
         ]
         try:
             await bot.set_my_commands(commands, language_code=lang)
@@ -2083,8 +2379,10 @@ async def _register_commands(bot: Bot) -> None:
     await bot.set_my_commands([
         BotCommand(command="start", description=t("en", "cmd_start")),
         BotCommand(command="downloads", description=t("en", "cmd_downloads")),
+        BotCommand(command="profile", description=t("en", "cmd_profile")),
         BotCommand(command="language", description=t("en", "cmd_language")),
         BotCommand(command="help", description=t("en", "cmd_help")),
+        BotCommand(command="admin", description=t("en", "cmd_admin")),
     ])
 
 

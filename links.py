@@ -11,6 +11,7 @@ SOURCE_LABELS = {
     "youtube": "یوتیوب",
     "instagram": "اینستاگرام",
     "facebook": "فیس‌بوک",
+    "tiktok": "تیک‌تاک",
     "generic": "اینترنت",
 }
 
@@ -30,6 +31,8 @@ def detect_source(url: str) -> str:
         return "youtube"
     if host.endswith("instagram.com"):
         return "instagram"
+    if host.endswith("tiktok.com"):
+        return "tiktok"
     if host.endswith("facebook.com") or host in ("fb.watch", "fb.com") or host.endswith("fb.watch"):
         return "facebook"
     return "generic"

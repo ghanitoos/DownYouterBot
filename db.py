@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS users (
     language    TEXT,
     created_at  TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    blocked_at  TEXT
+    blocked_at  TEXT,
+    phone       TEXT,
+    referred_by INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
     media_id       TEXT NOT NULL,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS cache (
     file_id        TEXT,
     channel_id     INTEGER,
     channel_msg_id INTEGER,
+    size_bytes     INTEGER,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     PRIMARY KEY (media_id, quality)
@@ -90,6 +93,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     file_id        TEXT,
     channel_id     INTEGER,
     channel_msg_id INTEGER,
+    size_bytes     INTEGER,
     created_at     TEXT NOT NULL,
     deleted_at     TEXT
 );
@@ -150,12 +154,15 @@ class Database:
     # Columns added after the first release; ALTER only when missing so
     # existing databases upgrade in place without losing history.
     _EXTRA_COLUMNS = {
-        "users": {"phone": "TEXT", "blocked_at": "TEXT"},
+        "users": {"phone": "TEXT", "blocked_at": "TEXT",
+                  "referred_by": "INTEGER"},
         "cache": {"uploader": "TEXT", "duration": "INTEGER",
-                  "source": "TEXT", "upload_date": "TEXT"},
+                  "source": "TEXT", "upload_date": "TEXT",
+                  "size_bytes": "INTEGER"},
         "downloads": {"performer": "TEXT", "uploader": "TEXT",
                       "duration": "INTEGER", "source": "TEXT",
-                      "upload_date": "TEXT", "deleted_at": "TEXT"},
+                      "upload_date": "TEXT", "deleted_at": "TEXT",
+                      "size_bytes": "INTEGER"},
     }
 
     def _migrate_columns(self) -> None:
@@ -299,6 +306,39 @@ class Database:
             ).fetchone()
         return row[0] if row and row[0] else None
 
+    # -- referrals ----------------------------------------------------------
+    def set_referrer(self, user_id: int, referrer_id: int) -> bool:
+        """Record who invited a user, once only.
+
+        Ignored for self-referrals, unknown referrers, and users who
+        already have a referrer recorded.
+        """
+        if not referrer_id or referrer_id == user_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT referred_by FROM users WHERE user_id=?",
+                (user_id,)).fetchone()
+            if row is None or row[0] is not None:
+                return False
+            exists = self._conn.execute(
+                "SELECT 1 FROM users WHERE user_id=?",
+                (referrer_id,)).fetchone()
+            if not exists:
+                return False
+            cur = self._conn.execute(
+                "UPDATE users SET referred_by=? "
+                "WHERE user_id=? AND referred_by IS NULL",
+                (referrer_id, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def referral_count(self, user_id: int) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) FROM users WHERE referred_by=?",
+                (user_id,)).fetchone()[0])
+
     # -- global cache (Telegram identifiers only, no local files) ---------
     def cache_get(self, media_id: str, quality: int | str) -> dict | None:
         with self._lock:
@@ -318,7 +358,8 @@ class Database:
                     uploader: str | None = None,
                     duration: int | None = None,
                     source: str | None = None,
-                    upload_date: str | None = None) -> None:
+                    upload_date: str | None = None,
+                    size_bytes: int | None = None) -> None:
         now = _now()
         with self._lock:
             self._conn.execute(
@@ -326,8 +367,9 @@ class Database:
                 INSERT INTO cache(media_id, quality, kind, title, performer,
                                   uploader, duration, source, upload_date,
                                   caption, source_url, file_id, channel_id,
-                                  channel_msg_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  channel_msg_id, size_bytes,
+                                  created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(media_id, quality) DO UPDATE SET
                     kind = excluded.kind,
                     title = COALESCE(excluded.title, cache.title),
@@ -343,12 +385,15 @@ class Database:
                     channel_id = COALESCE(excluded.channel_id, cache.channel_id),
                     channel_msg_id = COALESCE(excluded.channel_msg_id,
                                               cache.channel_msg_id),
+                    size_bytes = COALESCE(excluded.size_bytes,
+                                          cache.size_bytes),
                     updated_at = excluded.updated_at
                 """,
                 (media_id, str(quality), kind or _kind_of(str(quality)),
                  title, performer, uploader, duration, source, upload_date,
                  caption, source_url, file_id, channel_id,
-                 channel_msg_id, now, now),
+                 channel_msg_id,
+                 int(size_bytes) if size_bytes else None, now, now),
             )
             self._conn.commit()
 
@@ -365,7 +410,8 @@ class Database:
                         uploader: str | None = None,
                         duration: int | None = None,
                         source: str | None = None,
-                        upload_date: str | None = None) -> int:
+                        upload_date: str | None = None,
+                        size_bytes: int | None = None) -> int:
         self.upsert_user(user_id)
         with self._lock:
             cur = self._conn.execute(
@@ -373,13 +419,16 @@ class Database:
                 INSERT INTO downloads(user_id, media_id, kind, quality, title,
                                       performer, uploader, duration, source,
                                       upload_date, source_url, file_id,
-                                      channel_id, channel_msg_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      channel_id, channel_msg_id, size_bytes,
+                                      created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, media_id, kind or _kind_of(str(quality)),
                  str(quality), title, performer, uploader, duration, source,
                  upload_date, source_url, file_id, channel_id,
-                 channel_msg_id, created_at or _now()),
+                 channel_msg_id,
+                 int(size_bytes) if size_bytes else None,
+                 created_at or _now()),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -477,6 +526,63 @@ class Database:
         start, end = berlin_day_bounds(now)
         return self.count_downloads_between(user_id, start, end)
 
+    def usage_today(self, user_id: int,
+                    now: datetime | None = None) -> dict:
+        """Files and bytes delivered today (Berlin); cache hits count,
+        soft-deleted items still count, unknown old sizes count as 0."""
+        start, end = berlin_day_bounds(now)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(size_bytes,0)),0) "
+                "FROM downloads WHERE user_id=? "
+                "AND created_at>=? AND created_at<?",
+                (user_id, start, end)).fetchone()
+        return {"files": int(row[0]), "bytes": int(row[1])}
+
+    @staticmethod
+    def _source_bucket(source: str | None) -> str:
+        value = (source or "").lower()
+        if value in ("youtube", "tiktok", "instagram"):
+            return value
+        return "others"  # facebook and everything else, per profile layout
+
+    def profile_stats(self, user_id: int,
+                      now: datetime | None = None) -> dict:
+        """Aggregates for the user profile page.
+
+        Counts every delivery (including items later deleted from the
+        history, matching the daily-limit accounting) and buckets sizes
+        by source; YouTube is also split into video/audio.
+        """
+        start, end = berlin_day_bounds(now)
+        buckets = ("youtube", "tiktok", "instagram", "others")
+
+        def blank() -> dict:
+            return {"files": 0, "bytes": 0,
+                    "by_source": {b: 0 for b in buckets},
+                    "youtube_video": 0, "youtube_audio": 0}
+
+        today, total = blank(), blank()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT created_at, source, kind, "
+                "COALESCE(size_bytes,0) AS size_bytes FROM downloads "
+                "WHERE user_id=?", (user_id,)).fetchall()
+        for row in rows:
+            size = int(row["size_bytes"] or 0)
+            bucket = self._source_bucket(row["source"])
+            for agg in (total, today) if start <= row["created_at"] < end \
+                    else (total,):
+                agg["files"] += 1
+                agg["bytes"] += size
+                agg["by_source"][bucket] += size
+                if bucket == "youtube":
+                    key = ("youtube_audio" if row["kind"] == "audio"
+                           else "youtube_video")
+                    agg[key] += size
+        return {"today": today, "total": total,
+                "referrals": self.referral_count(user_id)}
+
     # -- runtime settings (admin-adjustable) --------------------------------
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
@@ -510,13 +616,23 @@ class Database:
                 dest.close()
         return path
 
-    def daily_limit(self, default: int = 20) -> int:
-        raw = self.get_setting("daily_limit")
+    def _int_setting(self, key: str, default: int) -> int:
+        raw = self.get_setting(key)
         try:
             value = int(raw) if raw is not None else default
         except ValueError:
             return default
         return max(0, value)
+
+    def daily_limit(self, default: int = 4) -> int:
+        """Legacy alias: the daily file limit."""
+        return self.daily_file_limit(default)
+
+    def daily_file_limit(self, default: int = 4) -> int:
+        return self._int_setting("daily_file_limit", default)
+
+    def daily_size_limit_mb(self, default: int = 500) -> int:
+        return self._int_setting("daily_size_limit_mb", default)
 
     # -- admin panel ----------------------------------------------------------
     _USER_SORTS = {
@@ -545,6 +661,15 @@ class Database:
                      WHERE d.user_id = u.user_id
                        AND d.created_at >= ? AND d.created_at < ?)
                         AS today_downloads,
+                    (SELECT COALESCE(SUM(COALESCE(d.size_bytes,0)),0)
+                     FROM downloads d WHERE d.user_id = u.user_id)
+                        AS total_bytes,
+                    (SELECT COALESCE(SUM(COALESCE(d.size_bytes,0)),0)
+                     FROM downloads d WHERE d.user_id = u.user_id
+                       AND d.created_at >= ? AND d.created_at < ?)
+                        AS today_bytes,
+                    (SELECT COUNT(*) FROM users r
+                     WHERE r.referred_by = u.user_id) AS referral_count,
                     (SELECT MAX(d.created_at) FROM downloads d
                      WHERE d.user_id = u.user_id
                        AND d.deleted_at IS NULL) AS last_download_at
@@ -552,7 +677,7 @@ class Database:
                 ORDER BY {order}
                 LIMIT ? OFFSET ?
                 """,
-                (start, end, limit, offset),
+                (start, end, start, end, limit, offset),
             ).fetchall()
         return [dict(r) for r in rows], total
 
@@ -569,10 +694,19 @@ class Database:
                     (SELECT COUNT(*) FROM downloads d
                      WHERE d.user_id = u.user_id
                        AND d.created_at >= ? AND d.created_at < ?)
-                        AS today_downloads
+                        AS today_downloads,
+                    (SELECT COALESCE(SUM(COALESCE(d.size_bytes,0)),0)
+                     FROM downloads d WHERE d.user_id = u.user_id)
+                        AS total_bytes,
+                    (SELECT COALESCE(SUM(COALESCE(d.size_bytes,0)),0)
+                     FROM downloads d WHERE d.user_id = u.user_id
+                       AND d.created_at >= ? AND d.created_at < ?)
+                        AS today_bytes,
+                    (SELECT COUNT(*) FROM users r
+                     WHERE r.referred_by = u.user_id) AS referral_count
                 FROM users u WHERE u.user_id = ?
                 """,
-                (start, end, user_id),
+                (start, end, start, end, user_id),
             ).fetchone()
         return dict(row) if row else None
 
@@ -590,6 +724,13 @@ class Database:
                 "SELECT COUNT(*) FROM downloads "
                 "WHERE created_at>=? AND created_at<?",
                 (start, end)).fetchone()[0])
+            today_bytes = int(self._conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes,0)),0) "
+                "FROM downloads WHERE created_at>=? AND created_at<?",
+                (start, end)).fetchone()[0])
+            total_bytes = int(self._conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes,0)),0) "
+                "FROM downloads").fetchone()[0])
             cached = int(self._conn.execute(
                 "SELECT COUNT(*) FROM cache").fetchone()[0])
             top_quality = self._conn.execute(
@@ -603,6 +744,8 @@ class Database:
             "blocked_users": blocked_users,
             "downloads_total": total,
             "downloads_today": today,
+            "bytes_today": today_bytes,
+            "bytes_total": total_bytes,
             "cache_entries": cached,
             "top_quality": (top_quality["quality"], top_quality["n"])
                            if top_quality else None,
@@ -797,6 +940,7 @@ class Database:
                     file_id=cached.get("file_id"),
                     channel_id=cached.get("channel_id"),
                     channel_msg_id=cached.get("channel_msg_id"),
+                    size_bytes=cached.get("size_bytes"),
                     created_at=ts,
                 )
                 report["downloads_imported"] += 1
