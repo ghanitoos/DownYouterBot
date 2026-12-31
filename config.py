@@ -56,8 +56,8 @@ class Settings:
     # admins are exempt. Admins can override it in the /admin panel
     # (stored in the settings table of data/bot.db).
     daily_limit: int = field(
-        default_factory=lambda: int(_env("DAILY_LIMIT", "20") or "20")
-        if (_env("DAILY_LIMIT", "20") or "20").isdigit() else 20
+        default_factory=lambda: int(_env("DAILY_LIMIT", "10") or "10")
+        if (_env("DAILY_LIMIT", "10") or "10").isdigit() else 10
     )
     max_filesize: int = 49_000_000  # stay under Telegram bot upload limit (~50MB)
 
