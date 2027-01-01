@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import ssl
 import time
+import urllib.request
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import yt_dlp
 
@@ -42,6 +45,13 @@ def _base_opts(settings: Settings, player_clients: list[str] | None = None) -> d
         "quiet": True,
         "noprogress": True,
         "noplaylist": True,
+        # Never hang forever on a stalled connection: without a socket
+        # timeout a single dead request left users stuck on the
+        # "fetching info" message indefinitely.
+        "socket_timeout": 20,
+        "retries": 2,
+        "fragment_retries": 2,
+        "extractor_retries": 1,
         # Node is installed on this machine; yt-dlp needs a JS runtime for
         # YouTube's n-challenge, otherwise some formats go missing.
         "js_runtimes": {"node": {}},
@@ -70,6 +80,105 @@ def _base_opts(settings: Settings, player_clients: list[str] | None = None) -> d
     return opts
 
 
+# Facebook share links (facebook.com/share/r/…, share/v/…, fb.watch/…)
+# are not understood by yt-dlp ("Unsupported URL: …/share/r/…"), so they
+# must be resolved to the real reel/video URL first by following the
+# redirect with a light HTTP request.
+_FACEBOOK_TRACKING_PARAMS = {
+    "mibextid", "rdid", "share_url", "ref", "refsrc", "_rdr", "sfnsn",
+    "mibextid", "extid", "paipv", "eav", "fs", "s", "wtsid",
+}
+
+
+def is_facebook_share_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("fb.watch", "fb.com") or host.endswith(".fb.watch"):
+        return True
+    if host.endswith("facebook.com"):
+        return parsed.path.startswith(("/share/", "/share"))
+    return False
+
+
+def clean_facebook_url(url: str) -> str:
+    """Drop tracking parameters (mibextid & co.) from a Facebook URL."""
+    parsed = urlparse(url)
+    if not (parsed.hostname or "").lower().endswith("facebook.com"):
+        return url
+    query = [
+        (key, value) for key, value in parse_qsl(parsed.query)
+        if key not in _FACEBOOK_TRACKING_PARAMS
+    ]
+    # Reel/video paths need no query at all; /watch needs only v=.
+    if "/reel/" in parsed.path or "/videos/" in parsed.path:
+        query = []
+    elif parsed.path.startswith("/watch"):
+        query = [(k, v) for k, v in query if k == "v"]
+    return urlunparse(parsed._replace(query=urlencode(query), fragment=""))
+
+
+def _resolve_facebook_share_sync(settings: Settings, url: str) -> str:
+    """Follow the share-link redirect; return the real URL.
+
+    Falls back to the original URL on any failure so the caller can
+    still try yt-dlp (and report a friendly error) instead of hanging.
+    """
+    if not is_facebook_share_url(url):
+        return clean_facebook_url(url)
+    handlers: list = []
+    if settings.proxy_url:
+        handlers.append(urllib.request.ProxyHandler(
+            {"http": settings.proxy_url, "https": settings.proxy_url}))
+    if _ssl_cert_file and Path(_ssl_cert_file).exists():
+        handlers.append(urllib.request.HTTPSHandler(
+            context=ssl.create_default_context(cafile=_ssl_cert_file)))
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(
+        url, method="GET",
+        headers={"User-Agent": "Mozilla/5.0 (compatible; LoadingDownBot/1.0)"})
+    try:
+        with opener.open(request, timeout=15) as response:
+            final_url = response.geturl()
+            # Some share links answer 200 with the real URL only in the
+            # page metadata (og:url / canonical / reel id), no redirect.
+            body = response.read(512_000).decode("utf-8", "ignore")
+    except Exception:
+        return url
+    if final_url and not is_facebook_share_url(final_url):
+        return clean_facebook_url(final_url)
+    import re
+
+    for pattern in (
+        r'property="og:url" content="([^"]+)"',
+        r'rel="canonical" href="([^"]+)"',
+        r'"video_id":"(\d+)"',
+    ):
+        match = re.search(pattern, body)
+        if not match:
+            continue
+        found = match.group(1).replace("&amp;", "&")
+        if found.isdigit():
+            return f"https://www.facebook.com/reel/{found}"
+        if "facebook.com" in found and not is_facebook_share_url(found):
+            return clean_facebook_url(found)
+    return url
+
+
+async def resolve_url(settings: Settings, url: str) -> str:
+    """Resolve Facebook share links; pass everything else through."""
+    from links import detect_source
+
+    if detect_source(url) != "facebook":
+        return url
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_resolve_facebook_share_sync, settings, url),
+            timeout=20,
+        )
+    except Exception:
+        return url
+
+
 def _extract_metadata_sync(settings: Settings, url: str) -> dict | None:
     from links import detect_source
 
@@ -90,8 +199,22 @@ def _extract_metadata_sync(settings: Settings, url: str) -> dict | None:
     return None
 
 
+METADATA_TIMEOUT_SECONDS = 60
+
+
 async def extract_metadata(settings: Settings, url: str) -> dict | None:
-    return await asyncio.to_thread(_extract_metadata_sync, settings, url)
+    """Metadata with a hard timeout.
+
+    Raises TimeoutError after METADATA_TIMEOUT_SECONDS so callers can
+    show a friendly error instead of leaving the user staring at the
+    "fetching info" message forever. (The worker thread may finish in
+    the background; its result is simply discarded.)
+    """
+    url = await resolve_url(settings, url)
+    return await asyncio.wait_for(
+        asyncio.to_thread(_extract_metadata_sync, settings, url),
+        timeout=METADATA_TIMEOUT_SECONDS,
+    )
 
 
 def _extract_channel_sync(settings: Settings, url: str,
@@ -223,6 +346,8 @@ def _download_sync(settings: Settings, url: str, video_id: str, quality: int,
                    progress_cb=None) -> Path:
     from links import detect_source
 
+    url = _resolve_facebook_share_sync(settings, url)
+
     attempts = _PLAYER_CLIENT_ATTEMPTS if detect_source(url) == "youtube" else [None, None]
     last_error: Exception | None = None
     for attempt, clients in enumerate(attempts):
@@ -352,6 +477,8 @@ def _download_audio_once_sync(
 def _download_audio_sync(settings: Settings, url: str, media_id: str, kbps: int,
                          progress_cb=None) -> Path:
     from links import detect_source
+
+    url = _resolve_facebook_share_sync(settings, url)
 
     attempts = _PLAYER_CLIENT_ATTEMPTS if detect_source(url) == "youtube" else [None, None]
     last_error: Exception | None = None

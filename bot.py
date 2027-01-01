@@ -52,6 +52,7 @@ from downloader import (
     download_audio,
     download_video,
     extract_metadata,
+    resolve_url,
 )
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
@@ -1921,12 +1922,25 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
                 reply_markup=ReplyKeyboardRemove())
             return
     source = detect_source(url)
-    media_id = make_media_id(url, source)
     # ReplyKeyboardRemove also drops the old share-phone reply keyboard.
     status = await message.reply(
         t(lang, "fetching_info", source=source_label(lang, source)),
         reply_markup=ReplyKeyboardRemove())
-    info = await extract_metadata(settings, url)
+    # Whatever happens below, the user must never be left staring at
+    # the "fetching info" message: every failure path edits it into a
+    # clear localized error. Facebook share links are resolved to the
+    # real reel/video URL first (yt-dlp rejects /share/… URLs).
+    try:
+        url = await resolve_url(settings, url)
+        info = await extract_metadata(settings, url)
+    except (asyncio.TimeoutError, TimeoutError):
+        await _edit_safe(status, t(lang, "error_network"))
+        return
+    except Exception as exc:  # noqa: BLE001 - friendly error, log details
+        logger.exception("metadata fetch failed for %s link", source)
+        await _edit_safe(status, _friendly_error(source, str(exc), lang))
+        return
+    media_id = make_media_id(url, source)
     if info is None:
         await _edit_safe(status, _friendly_error(source, "metadata", lang))
         return
@@ -1981,6 +1995,10 @@ def _friendly_error(source: str, text: str, lang: str) -> str:
             return t(lang, "error_login", source=source_label(lang, source))
         return t(lang, "error_rejected")
     if "unsupported url" in lowered or "no video" in lowered or "metadata" in lowered:
+        # Facebook/Instagram metadata failures are almost always the
+        # login wall (e.g. unresolved share links), not a missing video.
+        if source in ("instagram", "facebook"):
+            return t(lang, "error_login", source=source_label(lang, source))
         return t(lang, "error_not_found")
     if "403" in lowered or "forbidden" in lowered:
         return t(lang, "error_forbidden")
