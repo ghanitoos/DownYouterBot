@@ -145,12 +145,26 @@ CREATE TABLE IF NOT EXISTS likes (
     media_id   TEXT NOT NULL,
     quality    TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1,
+    vote       INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, media_id, quality)
 );
 CREATE INDEX IF NOT EXISTS idx_likes_media
     ON likes(media_id, quality, active);
+CREATE TABLE IF NOT EXISTS video_views (
+    media_id TEXT NOT NULL,
+    quality  TEXT NOT NULL,
+    views    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (media_id, quality)
+);
+CREATE TABLE IF NOT EXISTS video_view_events (
+    user_id        INTEGER NOT NULL,
+    media_id       TEXT NOT NULL,
+    quality        TEXT NOT NULL,
+    last_viewed_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, media_id, quality)
+);
 CREATE TABLE IF NOT EXISTS like_notifications (
     user_id    INTEGER NOT NULL,
     media_id   TEXT NOT NULL,
@@ -205,6 +219,9 @@ class Database:
                       "size_bytes": "INTEGER",
                       "origin": "TEXT NOT NULL DEFAULT 'download'",
                       "shared_from": "INTEGER"},
+        # vote: 1 = like, -1 = dislike, 0 = no vote. Older rows only
+        # had `active` (1 = liked); _migrate_columns backfills vote.
+        "likes": {"vote": "INTEGER NOT NULL DEFAULT 0"},
     }
 
     def _migrate_columns(self) -> None:
@@ -215,6 +232,12 @@ class Database:
                 if name not in existing:
                     self._conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        # Keep vote/active in sync for rows written before `vote`
+        # existed: an old active=1 row is a like. Idempotent.
+        self._conn.execute(
+            "UPDATE likes SET vote=1 WHERE active=1 AND vote=0")
+        self._conn.execute(
+            "UPDATE likes SET vote=0 WHERE active=0 AND vote=1")
 
     # -- users ------------------------------------------------------------
     def upsert_user(self, user_id: int, username: str | None = None,
@@ -488,70 +511,107 @@ class Database:
                 """, (other_id, user_id, user_id)).fetchone()
         return row is not None
 
-    # -- likes ---------------------------------------------------------------
-    # A like belongs to the video itself (media_id + quality), not to one
-    # user's history row, so the count is the same in every list and
-    # survives the owner deleting the item from their history. Unliking
-    # flips active to 0 instead of deleting, which (with
-    # like_notifications) keeps re-likes from re-notifying the owner.
-    def toggle_like(self, user_id: int, media_id: str,
-                    quality: int | str) -> tuple[bool, int]:
-        """Flip a user's like; returns (now_liked, total_active_likes)."""
+    # -- likes & dislikes --------------------------------------------------
+    # A vote belongs to the video itself (media_id + quality), not to
+    # one user's history row, so counts are the same in every list and
+    # survive the owner deleting the item. Each user has at most one
+    # vote per video: vote=1 like, vote=-1 dislike, vote=0 none.
+    # `active` is kept in sync (1 only for a like) for older readers.
+    # Rows are never deleted, which (with like_notifications) keeps
+    # re-likes from re-notifying the owner.
+    def toggle_vote(self, user_id: int, media_id: str,
+                    quality: int | str,
+                    desired: int) -> tuple[int, int, int]:
+        """Toggle a like (desired=1) or dislike (desired=-1).
+
+        Tapping the current vote removes it; tapping the other one
+        switches. Returns (current_vote, like_count, dislike_count).
+        """
+        if desired not in (1, -1):
+            raise ValueError("desired vote must be 1 or -1")
         now = _now()
         with self._lock:
             row = self._conn.execute(
-                "SELECT active FROM likes WHERE user_id=? AND media_id=? "
+                "SELECT vote FROM likes WHERE user_id=? AND media_id=? "
                 "AND quality=?", (user_id, media_id, str(quality))
             ).fetchone()
+            current = int(row[0]) if row else 0
+            vote = 0 if current == desired else desired
             if row is None:
                 self._conn.execute(
-                    "INSERT INTO likes(user_id, media_id, quality, active, "
-                    "created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
-                    (user_id, media_id, str(quality), now, now))
-                liked = True
+                    "INSERT INTO likes(user_id, media_id, quality, "
+                    "active, vote, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, media_id, str(quality),
+                     1 if vote == 1 else 0, vote, now, now))
             else:
-                liked = not bool(row[0])
                 self._conn.execute(
-                    "UPDATE likes SET active=?, updated_at=? "
+                    "UPDATE likes SET active=?, vote=?, updated_at=? "
                     "WHERE user_id=? AND media_id=? AND quality=?",
-                    (1 if liked else 0, now, user_id, media_id,
-                     str(quality)))
+                    (1 if vote == 1 else 0, vote, now, user_id,
+                     media_id, str(quality)))
             self._conn.commit()
-            count = int(self._conn.execute(
-                "SELECT COUNT(*) FROM likes WHERE media_id=? AND quality=? "
-                "AND active=1", (media_id, str(quality))).fetchone()[0])
-        return liked, count
+            likes, dislikes = self._vote_counts_locked(media_id, quality)
+        return vote, likes, dislikes
 
-    def like_counts(self, pairs) -> dict:
-        """{(media_id, quality): active like count} for the given pairs."""
+    def _vote_counts_locked(self, media_id: str,
+                            quality: int | str) -> tuple[int, int]:
+        row = self._conn.execute(
+            "SELECT SUM(vote=1), SUM(vote=-1) FROM likes "
+            "WHERE media_id=? AND quality=?",
+            (media_id, str(quality))).fetchone()
+        return int(row[0] or 0), int(row[1] or 0)
+
+    def toggle_like(self, user_id: int, media_id: str,
+                    quality: int | str) -> tuple[bool, int]:
+        """Flip a user's like; returns (now_liked, total_likes)."""
+        vote, likes, _ = self.toggle_vote(user_id, media_id, quality, 1)
+        return vote == 1, likes
+
+    def vote_counts(self, pairs) -> dict:
+        """{(media_id, quality): (likes, dislikes)} for the pairs."""
         pairs = {(str(m), str(q)) for m, q in pairs}
         if not pairs:
             return {}
         with self._lock:
             rows = self._conn.execute(
-                "SELECT media_id, quality, COUNT(*) FROM likes "
-                "WHERE active=1 GROUP BY media_id, quality").fetchall()
+                "SELECT media_id, quality, SUM(vote=1), SUM(vote=-1) "
+                "FROM likes GROUP BY media_id, quality").fetchall()
+        return {(r[0], r[1]): (int(r[2] or 0), int(r[3] or 0))
+                for r in rows if (r[0], r[1]) in pairs}
+
+    def like_counts(self, pairs) -> dict:
+        """{(media_id, quality): like count} for the given pairs."""
+        return {pair: counts[0]
+                for pair, counts in self.vote_counts(pairs).items()}
+
+    def user_votes(self, user_id: int, pairs) -> dict:
+        """{(media_id, quality): vote} for pairs this user voted on."""
+        pairs = {(str(m), str(q)) for m, q in pairs}
+        if not pairs:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT media_id, quality, vote FROM likes "
+                "WHERE user_id=? AND vote!=0", (user_id,)).fetchall()
         return {(r[0], r[1]): int(r[2]) for r in rows
                 if (r[0], r[1]) in pairs}
 
     def liked_pairs(self, user_id: int, pairs) -> set:
         """Subset of pairs this user currently likes."""
-        pairs = {(str(m), str(q)) for m, q in pairs}
-        if not pairs:
-            return set()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT media_id, quality FROM likes "
-                "WHERE user_id=? AND active=1", (user_id,)).fetchall()
-        return {(r[0], r[1]) for r in rows} & pairs
+        return {pair for pair, vote
+                in self.user_votes(user_id, pairs).items() if vote == 1}
 
     def total_likes_received(self, owner_id: int) -> int:
-        """Active likes on the distinct videos in the owner's list."""
+        """Likes on the distinct videos in the owner's list.
+
+        Dislikes are not subtracted; they are shown separately.
+        """
         with self._lock:
             return int(self._conn.execute(
                 """
                 SELECT COUNT(*) FROM likes l
-                WHERE l.active=1 AND EXISTS (
+                WHERE l.vote=1 AND EXISTS (
                     SELECT 1 FROM downloads d
                     WHERE d.user_id=? AND d.deleted_at IS NULL
                       AND d.media_id=l.media_id AND d.quality=l.quality)
@@ -569,6 +629,66 @@ class Database:
                 (user_id, media_id, str(quality), owner_id, _now()))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # -- video views -------------------------------------------------------
+    # Views belong to the video itself (media_id + quality), like
+    # votes. One viewer counts at most once per video per hour, so
+    # repeated taps / page refreshes do not inflate the counter; the
+    # owner is excluded by the caller.
+    def record_view(self, user_id: int, media_id: str,
+                    quality: int | str,
+                    window_seconds: int = 3600) -> int:
+        """Count a view unless this user viewed it within the window.
+
+        Returns the total view count after this call.
+        """
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_viewed_at FROM video_view_events "
+                "WHERE user_id=? AND media_id=? AND quality=?",
+                (user_id, media_id, str(quality))).fetchone()
+            counted = True
+            if row is not None:
+                try:
+                    last = datetime.fromisoformat(row[0])
+                    if last.tzinfo is None:
+                        last = last.replace(tzinfo=timezone.utc)
+                    counted = (now_dt - last).total_seconds() \
+                        >= window_seconds
+                except ValueError:
+                    counted = True
+            if counted:
+                self._conn.execute(
+                    "INSERT INTO video_views(media_id, quality, views) "
+                    "VALUES (?, ?, 1) ON CONFLICT(media_id, quality) "
+                    "DO UPDATE SET views = views + 1",
+                    (media_id, str(quality)))
+                self._conn.execute(
+                    "INSERT INTO video_view_events(user_id, media_id, "
+                    "quality, last_viewed_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(user_id, media_id, quality) "
+                    "DO UPDATE SET last_viewed_at = excluded.last_viewed_at",
+                    (user_id, media_id, str(quality), now))
+                self._conn.commit()
+            total = self._conn.execute(
+                "SELECT views FROM video_views "
+                "WHERE media_id=? AND quality=?",
+                (media_id, str(quality))).fetchone()
+        return int(total[0]) if total else 0
+
+    def view_counts(self, pairs) -> dict:
+        """{(media_id, quality): view count} for the given pairs."""
+        pairs = {(str(m), str(q)) for m, q in pairs}
+        if not pairs:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT media_id, quality, views FROM video_views"
+            ).fetchall()
+        return {(r[0], r[1]): int(r[2]) for r in rows
+                if (r[0], r[1]) in pairs}
 
     def has_download(self, user_id: int, media_id: str,
                      quality: int | str) -> bool:

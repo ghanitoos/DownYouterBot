@@ -43,7 +43,8 @@ from aiogram.types import (
 
 from backup import backup_loop, send_backup
 from db import Database, clamp_page
-from display import button_text, clean_title, display_name, list_item_text
+from display import (button_text, clean_title, display_name,
+                     list_item_text, meta_line, truncate_words)
 from config import Settings, load_settings
 from downloader import (
     AUDIO_BITRATES,
@@ -589,14 +590,19 @@ def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
     lines = [t(lang, "downloads_title"), ""]
     if notice:
         lines = [notice, ""] + lines
-    counts = db.like_counts([(r["media_id"], r["quality"]) for r in rows])
-    for row in rows:
-        likes = counts.get((row["media_id"], str(row["quality"])), 0)
-        lines.append(list_item_text(row, lang)
-                     + (f"  ❤️ {local_number(lang, likes)}" if likes else ""))
+    counts = db.vote_counts([(r["media_id"], r["quality"]) for r in rows])
+    for index, row in enumerate(rows):
+        number = local_number(lang, page * PAGE_SIZE + index + 1)
+        likes, dislikes = counts.get(
+            (row["media_id"], str(row["quality"])), (0, 0))
+        votes = ""
+        if likes or dislikes:
+            votes = (f"  ❤️ {local_number(lang, likes)}"
+                     f" • 👎 {local_number(lang, dislikes)}")
+        lines.append(f"{number}. " + list_item_text(row, lang) + votes)
         buttons.append([
             InlineKeyboardButton(
-                text=button_text(row, lang),
+                text=f"{number} {button_text(row, lang)}",
                 callback_data=f"hist_item|{row['id']}"),
             InlineKeyboardButton(
                 text="📤",
@@ -1030,25 +1036,20 @@ def _contact_videos_view(viewer_id: int, owner_id: int, lang: str,
     lines = [t(lang, "profile_videos_title", name=name), ""]
     buttons = []
     pairs = [(r["media_id"], r["quality"]) for r in rows]
-    counts = db.like_counts(pairs)
-    liked = db.liked_pairs(viewer_id, pairs)
-    for row in rows:
-        lines.append(list_item_text(row, lang))
-        pair = (row["media_id"], str(row["quality"]))
-        heart = "❤️" if pair in liked else "🤍"
-        row_buttons = [
-            InlineKeyboardButton(
-                text=button_text(row, lang),
-                callback_data=f"cvid_item|{owner_id}|{row['id']}|{page}"),
-            InlineKeyboardButton(
-                text=f"{heart} {local_number(lang, counts.get(pair, 0))}",
-                callback_data=f"cvid_like|{owner_id}|{row['id']}|{page}"),
-        ]
-        if viewer_id != owner_id:
-            row_buttons.append(InlineKeyboardButton(
-                text=t(lang, "add_to_list_btn"),
-                callback_data=f"cvid_add|{owner_id}|{row['id']}|{page}"))
-        buttons.append(row_buttons)
+    views = db.view_counts(pairs)
+    for index, row in enumerate(rows):
+        number = local_number(lang, page * PAGE_SIZE + index + 1)
+        icon = "🎵" if row.get("kind") == "audio" else "🎬"
+        count = views.get((row["media_id"], str(row["quality"])), 0)
+        # Simple rows only: number, title, view count. Likes/dislikes
+        # and the rest of the details live on the video page.
+        lines.append(
+            f"{number}. {icon} "
+            f"{truncate_words(display_name(row, lang), 50)}"
+            f"  👁 {local_number(lang, count)}")
+        buttons.append([InlineKeyboardButton(
+            text=f"{number} {button_text(row, lang)}",
+            callback_data=f"cvid_open|{owner_id}|{row['id']}|{page}")])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(
@@ -1086,6 +1087,104 @@ async def on_contact_videos(query: CallbackQuery) -> None:
     status, text, keyboard = _contact_videos_view(
         query.from_user.id, owner_id, lang, page)
     if status != "ok":
+        await query.answer(text, show_alert=True)
+        return
+    await query.answer()
+    await _edit_or_reply(query, text, keyboard)
+
+
+def _contact_video_page(viewer_id: int, owner_id: int, download_id: int,
+                        lang: str, page: int = 0,
+                        count_view: bool = False):
+    """(status, text, keyboard) for one video opened from a list.
+
+    Like/dislike, add-to-my-list and receive all live here; the back
+    button returns to the same list page the viewer came from.
+    """
+    access = _profile_access(viewer_id, owner_id)
+    if access != "ok":
+        return access, t(lang, "contact_not_allowed"), None
+    row = db.get_download(download_id, owner_id)
+    if not row:
+        return "not_found", t(lang, "invalid_request"), None
+    owner = db.get_user(owner_id) or {}
+    pair = (row["media_id"], str(row["quality"]))
+    likes, dislikes = db.vote_counts([pair]).get(pair, (0, 0))
+    if count_view and viewer_id != owner_id:
+        # Opening the page is a view (owner excluded; repeat taps by
+        # the same viewer within an hour count once, see record_view).
+        views = db.record_view(viewer_id, row["media_id"], row["quality"])
+    else:
+        views = db.view_counts([pair]).get(pair, 0)
+    vote = db.user_votes(viewer_id, [pair]).get(pair, 0)
+    icon = "🎵" if row.get("kind") == "audio" else "🎬"
+    lines = [f"{icon} {display_name(row, lang)}"]
+    meta = meta_line(row, lang)
+    if meta:
+        lines.append(meta)
+    if viewer_id != owner_id:
+        lines.append(t(lang, "profile_from_line",
+                       name=_contact_label(owner, lang)))
+    if row.get("size_bytes"):
+        lines.append(f"📦 {format_bytes(row['size_bytes'], lang)}")
+    lines += ["", t(lang, "video_votes_line",
+                    likes=local_number(lang, likes),
+                    dislikes=local_number(lang, dislikes),
+                    views=local_number(lang, views))]
+    like_text = (f"{'✅ ' if vote == 1 else ''}{t(lang, 'like_btn')} "
+                 f"({local_number(lang, likes)})")
+    dislike_text = (f"{'✅ ' if vote == -1 else ''}"
+                    f"{t(lang, 'dislike_btn')} "
+                    f"({local_number(lang, dislikes)})")
+    buttons = [[
+        InlineKeyboardButton(
+            text=like_text,
+            callback_data=f"cvid_vote|{owner_id}|{download_id}|{page}|1"),
+        InlineKeyboardButton(
+            text=dislike_text,
+            callback_data=f"cvid_vote|{owner_id}|{download_id}|{page}|-1"),
+    ]]
+    if viewer_id != owner_id:
+        in_list = db.has_download(viewer_id, row["media_id"],
+                                  row["quality"])
+        buttons.append([InlineKeyboardButton(
+            text=(t(lang, "already_in_list") if in_list
+                  else t(lang, "add_to_list_btn")),
+            callback_data=f"cvid_add|{owner_id}|{download_id}|{page}")])
+    else:
+        buttons.append([
+            InlineKeyboardButton(
+                text=t(lang, "share_btn"),
+                callback_data=f"share|{download_id}|{page}"),
+            InlineKeyboardButton(
+                text=t(lang, "delete_item_btn"),
+                callback_data=f"hist_del|{download_id}|{page}"),
+        ])
+    buttons.append([InlineKeyboardButton(
+        text=t(lang, "get_video_btn"),
+        callback_data=f"cvid_item|{owner_id}|{download_id}|{page}")])
+    buttons.append([InlineKeyboardButton(
+        text=t(lang, "back_list_btn"),
+        callback_data=f"cvid|{owner_id}|{page}")])
+    return ("ok", "\n".join(lines),
+            InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("cvid_open|"))
+async def on_contact_video_open(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        owner_id, download_id = int(parts[1]), int(parts[2])
+        page = max(0, int(parts[3])) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    status, text, keyboard = _contact_video_page(
+        query.from_user.id, owner_id, download_id, lang, page,
+        count_view=True)
+    if status != "ok" or keyboard is None:
         await query.answer(text, show_alert=True)
         return
     await query.answer()
@@ -1142,6 +1241,7 @@ async def _send_profile_item(bot: Bot, viewer_id: int, owner_id: int,
     if not sent:
         return "failed"
     if viewer_id != owner_id:
+        db.record_view(viewer_id, row["media_id"], row["quality"])
         new_id = db.record_download(
             viewer_id, row["media_id"], row["quality"], kind=row["kind"],
             title=row.get("title"), performer=row.get("performer"),
@@ -1184,24 +1284,27 @@ async def on_contact_video_item(query: CallbackQuery) -> None:
         await query.answer(t(lang, "invalid_request"), show_alert=True)
 
 
-async def _like_profile_item(bot: Bot, viewer_id: int, owner_id: int,
-                             download_id: int) -> str:
-    """Toggle the viewer's like on one item in a contact's list.
+async def _vote_profile_item(bot: Bot, viewer_id: int, owner_id: int,
+                             download_id: int, desired: int) -> str:
+    """Toggle the viewer's like (1) or dislike (-1) on one item.
 
-    Returns 'liked', 'unliked', 'denied' or 'not_found'. The owner gets
-    a short notice on a new like, but only the first time this liker
-    likes this video in their list, so like/unlike toggling cannot spam
-    them. Liking your own item just toggles it without a notice.
+    Returns 'liked', 'unliked', 'disliked', 'undisliked', 'denied' or
+    'not_found'. Like and dislike exclude each other; tapping the
+    current vote removes it. The owner gets a short notice on a new
+    like, but only the first time this liker likes this video in
+    their list, so toggling cannot spam them. Dislikes never notify.
+    Voting on your own item just toggles it without a notice.
     """
     if _profile_access(viewer_id, owner_id) != "ok":
         return "denied"
     row = db.get_download(download_id, owner_id)
     if not row:
         return "not_found"
-    liked, _count = db.toggle_like(viewer_id, row["media_id"],
-                                   row["quality"])
-    if liked and viewer_id != owner_id and db.claim_like_notification(
-            viewer_id, row["media_id"], row["quality"], owner_id):
+    vote, _likes, _dislikes = db.toggle_vote(
+        viewer_id, row["media_id"], row["quality"], desired)
+    if vote == 1 and viewer_id != owner_id \
+            and db.claim_like_notification(
+                viewer_id, row["media_id"], row["quality"], owner_id):
         owner = db.get_user(owner_id) or {}
         owner_lang = languages.get(owner_id) or owner.get("language") or "en"
         if owner_lang not in LANGUAGES:
@@ -1215,7 +1318,18 @@ async def _like_profile_item(bot: Bot, viewer_id: int, owner_id: int,
                   title=display_name(row, owner_lang)))
         except (TelegramBadRequest, TelegramForbiddenError):
             pass  # owner blocked the bot; the like still counts
-    return "liked" if liked else "unliked"
+    if vote == 1:
+        return "liked"
+    if vote == -1:
+        return "disliked"
+    return "unliked" if desired == 1 else "undisliked"
+
+
+async def _like_profile_item(bot: Bot, viewer_id: int, owner_id: int,
+                             download_id: int) -> str:
+    """Backward-compatible like toggle (old inline buttons)."""
+    return await _vote_profile_item(bot, viewer_id, owner_id,
+                                    download_id, 1)
 
 
 def _add_profile_item_to_list(viewer_id: int, owner_id: int,
@@ -1251,8 +1365,42 @@ def _add_profile_item_to_list(viewer_id: int, owner_id: int,
 
 
 @router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("cvid_vote|"))
+async def on_contact_video_vote(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        owner_id, download_id = int(parts[1]), int(parts[2])
+        page = max(0, int(parts[3])) if len(parts) > 3 else 0
+        desired = int(parts[4]) if len(parts) > 4 else 1
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    if desired not in (1, -1):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    status = await _vote_profile_item(
+        query.bot, query.from_user.id, owner_id, download_id, desired)
+    if status in ("liked", "unliked", "disliked", "undisliked"):
+        await query.answer({"liked": "❤️", "unliked": "🤍",
+                            "disliked": "👎",
+                            "undisliked": "👍"}[status])
+        _status, text, keyboard = _contact_video_page(
+            query.from_user.id, owner_id, download_id, lang, page)
+        if keyboard is not None:
+            await _edit_or_reply(query, text, keyboard)
+    elif status == "denied":
+        await query.answer(t(lang, "contact_not_allowed"),
+                           show_alert=True)
+    else:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+
+
+@router.callback_query(
     lambda c: bool(c.data) and c.data.startswith("cvid_like|"))
 async def on_contact_video_like(query: CallbackQuery) -> None:
+    # Old buttons in existing chats: same as tapping Like, then the
+    # refreshed video page is shown.
     lang = _user_lang(query.from_user)
     parts = (query.data or "").split("|")
     try:
@@ -1265,9 +1413,10 @@ async def on_contact_video_like(query: CallbackQuery) -> None:
         query.bot, query.from_user.id, owner_id, download_id)
     if status in ("liked", "unliked"):
         await query.answer("❤️" if status == "liked" else "🤍")
-        _status, text, keyboard = _contact_videos_view(
-            query.from_user.id, owner_id, lang, page)
-        await _edit_or_reply(query, text, keyboard)
+        _status, text, keyboard = _contact_video_page(
+            query.from_user.id, owner_id, download_id, lang, page)
+        if keyboard is not None:
+            await _edit_or_reply(query, text, keyboard)
     elif status == "denied":
         await query.answer(t(lang, "contact_not_allowed"),
                            show_alert=True)
@@ -1282,6 +1431,7 @@ async def on_contact_video_add(query: CallbackQuery) -> None:
     parts = (query.data or "").split("|")
     try:
         owner_id, download_id = int(parts[1]), int(parts[2])
+        page = max(0, int(parts[3])) if len(parts) > 3 else 0
     except (IndexError, ValueError):
         await query.answer(t(lang, "invalid_request"), show_alert=True)
         return
@@ -1289,6 +1439,10 @@ async def on_contact_video_add(query: CallbackQuery) -> None:
         query.from_user.id, owner_id, download_id)
     if status == "added":
         await query.answer(t(lang, "added_to_list"), show_alert=True)
+        _status, text, keyboard = _contact_video_page(
+            query.from_user.id, owner_id, download_id, lang, page)
+        if keyboard is not None:
+            await _edit_or_reply(query, text, keyboard)
     elif status == "exists":
         await query.answer(t(lang, "already_in_list"), show_alert=True)
     elif status == "denied":
