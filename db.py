@@ -140,6 +140,25 @@ CREATE TABLE IF NOT EXISTS shares (
 );
 CREATE INDEX IF NOT EXISTS idx_shares_sender_date
     ON shares(sender_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS likes (
+    user_id    INTEGER NOT NULL,
+    media_id   TEXT NOT NULL,
+    quality    TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, media_id, quality)
+);
+CREATE INDEX IF NOT EXISTS idx_likes_media
+    ON likes(media_id, quality, active);
+CREATE TABLE IF NOT EXISTS like_notifications (
+    user_id    INTEGER NOT NULL,
+    media_id   TEXT NOT NULL,
+    quality    TEXT NOT NULL,
+    owner_id   INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, media_id, quality, owner_id)
+);
 """
 
 
@@ -403,10 +422,11 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
-    # -- editable profile (display name, bio, video visibility) ----------
+    # -- editable profile (display name, bio) ----------------------------
     # display_name/bio are NULL until the user sets them; the Telegram
-    # first_name is the default display name. videos_public defaults to
-    # 1 (contacts may see the video list) and the user can switch it off.
+    # first_name is the default display name. (The legacy videos_public
+    # column is kept for compatibility but no longer has any effect:
+    # contacts always see each other's video lists.)
     def set_display_name(self, user_id: int,
                          value: str | None) -> bool:
         with self._lock:
@@ -466,6 +486,98 @@ class Database:
                        OR user_id = (SELECT referred_by FROM users
                                      WHERE user_id = ?))
                 """, (other_id, user_id, user_id)).fetchone()
+        return row is not None
+
+    # -- likes ---------------------------------------------------------------
+    # A like belongs to the video itself (media_id + quality), not to one
+    # user's history row, so the count is the same in every list and
+    # survives the owner deleting the item from their history. Unliking
+    # flips active to 0 instead of deleting, which (with
+    # like_notifications) keeps re-likes from re-notifying the owner.
+    def toggle_like(self, user_id: int, media_id: str,
+                    quality: int | str) -> tuple[bool, int]:
+        """Flip a user's like; returns (now_liked, total_active_likes)."""
+        now = _now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active FROM likes WHERE user_id=? AND media_id=? "
+                "AND quality=?", (user_id, media_id, str(quality))
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO likes(user_id, media_id, quality, active, "
+                    "created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+                    (user_id, media_id, str(quality), now, now))
+                liked = True
+            else:
+                liked = not bool(row[0])
+                self._conn.execute(
+                    "UPDATE likes SET active=?, updated_at=? "
+                    "WHERE user_id=? AND media_id=? AND quality=?",
+                    (1 if liked else 0, now, user_id, media_id,
+                     str(quality)))
+            self._conn.commit()
+            count = int(self._conn.execute(
+                "SELECT COUNT(*) FROM likes WHERE media_id=? AND quality=? "
+                "AND active=1", (media_id, str(quality))).fetchone()[0])
+        return liked, count
+
+    def like_counts(self, pairs) -> dict:
+        """{(media_id, quality): active like count} for the given pairs."""
+        pairs = {(str(m), str(q)) for m, q in pairs}
+        if not pairs:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT media_id, quality, COUNT(*) FROM likes "
+                "WHERE active=1 GROUP BY media_id, quality").fetchall()
+        return {(r[0], r[1]): int(r[2]) for r in rows
+                if (r[0], r[1]) in pairs}
+
+    def liked_pairs(self, user_id: int, pairs) -> set:
+        """Subset of pairs this user currently likes."""
+        pairs = {(str(m), str(q)) for m, q in pairs}
+        if not pairs:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT media_id, quality FROM likes "
+                "WHERE user_id=? AND active=1", (user_id,)).fetchall()
+        return {(r[0], r[1]) for r in rows} & pairs
+
+    def total_likes_received(self, owner_id: int) -> int:
+        """Active likes on the distinct videos in the owner's list."""
+        with self._lock:
+            return int(self._conn.execute(
+                """
+                SELECT COUNT(*) FROM likes l
+                WHERE l.active=1 AND EXISTS (
+                    SELECT 1 FROM downloads d
+                    WHERE d.user_id=? AND d.deleted_at IS NULL
+                      AND d.media_id=l.media_id AND d.quality=l.quality)
+                """, (owner_id,)).fetchone()[0])
+
+    def claim_like_notification(self, user_id: int, media_id: str,
+                                quality: int | str,
+                                owner_id: int) -> bool:
+        """True only the first time this liker/video/owner is notified."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO like_notifications"
+                "(user_id, media_id, quality, owner_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, media_id, str(quality), owner_id, _now()))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def has_download(self, user_id: int, media_id: str,
+                     quality: int | str) -> bool:
+        """Whether the video is already in the user's visible list."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM downloads WHERE user_id=? AND media_id=? "
+                "AND quality=? AND deleted_at IS NULL LIMIT 1",
+                (user_id, media_id, str(quality))).fetchone()
         return row is not None
 
     # -- sharing -------------------------------------------------------------

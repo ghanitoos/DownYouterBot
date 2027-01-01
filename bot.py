@@ -408,6 +408,9 @@ def _profile_view(user_id: int, lang: str,
     lines.append(t(lang, "profile_referral_line", link=link))
     lines.append(t(lang, "profile_friends_line",
                    count=local_number(lang, stats["referrals"])))
+    lines.append(t(lang, "profile_likes_line",
+                   count=local_number(lang,
+                                      db.total_likes_received(user_id))))
     if not admin and not limits["has_custom"]:
         reward = {
             "level": local_number(lang, limits["level"]),
@@ -586,8 +589,11 @@ def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
     lines = [t(lang, "downloads_title"), ""]
     if notice:
         lines = [notice, ""] + lines
+    counts = db.like_counts([(r["media_id"], r["quality"]) for r in rows])
     for row in rows:
-        lines.append(list_item_text(row, lang))
+        likes = counts.get((row["media_id"], str(row["quality"])), 0)
+        lines.append(list_item_text(row, lang)
+                     + (f"  ❤️ {local_number(lang, likes)}" if likes else ""))
         buttons.append([
             InlineKeyboardButton(
                 text=button_text(row, lang),
@@ -889,8 +895,9 @@ async def on_contacts_page(query: CallbackQuery) -> None:
 # -- contact profiles, their videos, and editing your own profile ----------
 # Contacts can open each other's profile (edited display name, bio,
 # member-since, video count) and browse the video list, receiving items
-# right inside the bot. The owner can make the list private; the owner
-# and admins always keep access. Items taken from a profile are recorded
+# right inside the bot. A contact's videos are always visible to their
+# contacts - there is no private mode and no approval step. Items taken
+# from a profile are recorded
 # in the viewer's history with origin='profile', so they never count
 # toward the daily download limit, and the same daily anti-spam cap as
 # sharing applies to sends from profiles.
@@ -901,21 +908,17 @@ _AWAITING_PROFILE_EDIT: dict[int, tuple[str, float]] = {}
 _AWAITING_PROFILE_TTL = 300  # seconds
 
 
-def _videos_public(row: dict) -> bool:
-    value = row.get("videos_public")
-    return True if value is None else bool(value)
-
-
 def _profile_access(viewer_id: int, owner_id: int) -> str:
-    """'ok', 'private', 'denied' or 'not_found' for a profile's videos."""
-    owner = db.get_user(owner_id)
-    if owner is None:
+    """'ok', 'denied' or 'not_found' for a profile's videos.
+
+    Contacts always see each other's videos (no approval, no private
+    mode); only non-contacts are turned away.
+    """
+    if db.get_user(owner_id) is None:
         return "not_found"
     if viewer_id == owner_id or _is_admin(viewer_id):
         return "ok"
-    if not db.is_contact(viewer_id, owner_id):
-        return "denied"
-    return "ok" if _videos_public(owner) else "private"
+    return "ok" if db.is_contact(viewer_id, owner_id) else "denied"
 
 
 def _contact_profile_view(viewer_id: int, owner_id: int, lang: str,
@@ -939,16 +942,12 @@ def _contact_profile_view(viewer_id: int, owner_id: int, lang: str,
                                          str(owner["created_at"])[:10])))
     lines.append(t(lang, "contact_profile_videos_count",
                    count=local_number(lang, total)))
-    access = _profile_access(viewer_id, owner_id)
-    buttons = []
-    if access == "ok":
-        if not _videos_public(owner):
-            lines.append(t(lang, "contact_profile_private"))
-        buttons.append([InlineKeyboardButton(
-            text=t(lang, "contact_videos_btn"),
-            callback_data=f"cvid|{owner_id}|0")])
-    else:  # private for this contact: profile yes, video list no
-        lines.append(t(lang, "contact_profile_private"))
+    lines.append(t(lang, "profile_likes_line",
+                   count=local_number(lang,
+                                      db.total_likes_received(owner_id))))
+    buttons = [[InlineKeyboardButton(
+        text=t(lang, "contact_videos_btn"),
+        callback_data=f"cvid|{owner_id}|0")]]
     if viewer_id == owner_id:
         buttons.append([InlineKeyboardButton(
             text=t(lang, "edit_profile_btn"),
@@ -1007,7 +1006,7 @@ async def on_contact_profile(query: CallbackQuery) -> None:
 
 def _contact_videos_view(viewer_id: int, owner_id: int, lang: str,
                          page: int = 0):
-    """(status, text, keyboard); status 'ok'/'private'/'denied'/..."""
+    """(status, text, keyboard); status 'ok'/'denied'/'not_found'."""
     owner = db.get_user(owner_id) or {}
     access = _profile_access(viewer_id, owner_id)
     back = InlineKeyboardMarkup(inline_keyboard=[
@@ -1019,9 +1018,7 @@ def _contact_videos_view(viewer_id: int, owner_id: int, lang: str,
             text=t(lang, "back_contacts_btn"), callback_data="contacts|0")],
     ])
     if access != "ok":
-        key = ("contact_profile_private" if access == "private"
-               else "contact_not_allowed")
-        return access, t(lang, key), back
+        return access, t(lang, "contact_not_allowed"), back
     name = _contact_label(owner, lang)
     rows, total = db.list_downloads(owner_id, PAGE_SIZE, page * PAGE_SIZE)
     if total == 0:
@@ -1032,11 +1029,26 @@ def _contact_videos_view(viewer_id: int, owner_id: int, lang: str,
                                         page * PAGE_SIZE)
     lines = [t(lang, "profile_videos_title", name=name), ""]
     buttons = []
+    pairs = [(r["media_id"], r["quality"]) for r in rows]
+    counts = db.like_counts(pairs)
+    liked = db.liked_pairs(viewer_id, pairs)
     for row in rows:
         lines.append(list_item_text(row, lang))
-        buttons.append([InlineKeyboardButton(
-            text=button_text(row, lang),
-            callback_data=f"cvid_item|{owner_id}|{row['id']}|{page}")])
+        pair = (row["media_id"], str(row["quality"]))
+        heart = "❤️" if pair in liked else "🤍"
+        row_buttons = [
+            InlineKeyboardButton(
+                text=button_text(row, lang),
+                callback_data=f"cvid_item|{owner_id}|{row['id']}|{page}"),
+            InlineKeyboardButton(
+                text=f"{heart} {local_number(lang, counts.get(pair, 0))}",
+                callback_data=f"cvid_like|{owner_id}|{row['id']}|{page}"),
+        ]
+        if viewer_id != owner_id:
+            row_buttons.append(InlineKeyboardButton(
+                text=t(lang, "add_to_list_btn"),
+                callback_data=f"cvid_add|{owner_id}|{row['id']}|{page}"))
+        buttons.append(row_buttons)
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(
@@ -1084,7 +1096,7 @@ async def _send_profile_item(bot: Bot, viewer_id: int, owner_id: int,
                              download_id: int) -> str:
     """Send one item from a contact's profile to the viewer.
 
-    Returns 'ok', 'private', 'denied', 'not_found', 'limit' or 'failed'.
+    Returns 'ok', 'denied', 'not_found', 'limit' or 'failed'.
     Recorded in the viewer's history with origin='profile' (never
     counts toward the daily limit); the daily share cap doubles as the
     anti-spam cap here. Taking your own item just re-sends it.
@@ -1162,14 +1174,125 @@ async def on_contact_video_item(query: CallbackQuery) -> None:
             t(lang, "profile_limit",
               limit=local_number(lang, SHARE_DAILY_LIMIT)),
             show_alert=True)
-    elif status == "private":
-        await query.answer(t(lang, "contact_profile_private"),
-                           show_alert=True)
     elif status == "denied":
         await query.answer(t(lang, "contact_not_allowed"),
                            show_alert=True)
     elif status == "failed":
         await query.answer(t(lang, "profile_send_failed"),
+                           show_alert=True)
+    else:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+
+
+async def _like_profile_item(bot: Bot, viewer_id: int, owner_id: int,
+                             download_id: int) -> str:
+    """Toggle the viewer's like on one item in a contact's list.
+
+    Returns 'liked', 'unliked', 'denied' or 'not_found'. The owner gets
+    a short notice on a new like, but only the first time this liker
+    likes this video in their list, so like/unlike toggling cannot spam
+    them. Liking your own item just toggles it without a notice.
+    """
+    if _profile_access(viewer_id, owner_id) != "ok":
+        return "denied"
+    row = db.get_download(download_id, owner_id)
+    if not row:
+        return "not_found"
+    liked, _count = db.toggle_like(viewer_id, row["media_id"],
+                                   row["quality"])
+    if liked and viewer_id != owner_id and db.claim_like_notification(
+            viewer_id, row["media_id"], row["quality"], owner_id):
+        owner = db.get_user(owner_id) or {}
+        owner_lang = languages.get(owner_id) or owner.get("language") or "en"
+        if owner_lang not in LANGUAGES:
+            owner_lang = "en"
+        viewer = db.get_user(viewer_id) or {}
+        try:
+            await bot.send_message(
+                owner_id,
+                t(owner_lang, "like_notice",
+                  name=_contact_label(viewer, owner_lang),
+                  title=display_name(row, owner_lang)))
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass  # owner blocked the bot; the like still counts
+    return "liked" if liked else "unliked"
+
+
+def _add_profile_item_to_list(viewer_id: int, owner_id: int,
+                              download_id: int) -> str:
+    """Copy one item from a contact's list into the viewer's own list.
+
+    No file is sent; the history row carries the same Telegram ids and
+    metadata with origin='profile', so it never counts toward the daily
+    limit. Returns 'added', 'exists', 'denied' or 'not_found'.
+    """
+    if _profile_access(viewer_id, owner_id) != "ok":
+        return "denied"
+    row = db.get_download(download_id, owner_id)
+    if not row:
+        return "not_found"
+    if db.has_download(viewer_id, row["media_id"], row["quality"]):
+        return "exists"
+    cached = db.cache_get(row["media_id"], row["quality"]) or {}
+    channel_id = row.get("channel_id") or cached.get("channel_id")
+    channel_msg_id = row.get("channel_msg_id") or cached.get("channel_msg_id")
+    db.record_download(
+        viewer_id, row["media_id"], row["quality"], kind=row["kind"],
+        title=row.get("title"), performer=row.get("performer"),
+        uploader=row.get("uploader"), duration=row.get("duration"),
+        source=row.get("source"), upload_date=row.get("upload_date"),
+        source_url=row.get("source_url"),
+        file_id=row.get("file_id") or cached.get("file_id"),
+        channel_id=int(channel_id) if channel_id else None,
+        channel_msg_id=int(channel_msg_id) if channel_msg_id else None,
+        size_bytes=row.get("size_bytes") or cached.get("size_bytes"),
+        origin="profile", shared_from=owner_id)
+    return "added"
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("cvid_like|"))
+async def on_contact_video_like(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        owner_id, download_id = int(parts[1]), int(parts[2])
+        page = max(0, int(parts[3])) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    status = await _like_profile_item(
+        query.bot, query.from_user.id, owner_id, download_id)
+    if status in ("liked", "unliked"):
+        await query.answer("❤️" if status == "liked" else "🤍")
+        _status, text, keyboard = _contact_videos_view(
+            query.from_user.id, owner_id, lang, page)
+        await _edit_or_reply(query, text, keyboard)
+    elif status == "denied":
+        await query.answer(t(lang, "contact_not_allowed"),
+                           show_alert=True)
+    else:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("cvid_add|"))
+async def on_contact_video_add(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        owner_id, download_id = int(parts[1]), int(parts[2])
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    status = _add_profile_item_to_list(
+        query.from_user.id, owner_id, download_id)
+    if status == "added":
+        await query.answer(t(lang, "added_to_list"), show_alert=True)
+    elif status == "exists":
+        await query.answer(t(lang, "already_in_list"), show_alert=True)
+    elif status == "denied":
+        await query.answer(t(lang, "contact_not_allowed"),
                            show_alert=True)
     else:
         await query.answer(t(lang, "invalid_request"), show_alert=True)
@@ -1185,7 +1308,6 @@ def _edit_profile_view(user_id: int, lang: str, notice: str = ""):
     lines.append(t(lang, "edit_profile_name_line", name=name))
     lines.append(t(lang, "edit_profile_bio_line", bio=row["bio"])
                  if row.get("bio") else t(lang, "edit_profile_bio_empty"))
-    public = _videos_public(row)
     buttons = [[InlineKeyboardButton(
         text=t(lang, "edit_name_btn"), callback_data="ep_name")]]
     if row.get("display_name"):
@@ -1197,10 +1319,6 @@ def _edit_profile_view(user_id: int, lang: str, notice: str = ""):
     if row.get("bio"):
         buttons.append([InlineKeyboardButton(
             text=t(lang, "delete_bio_btn"), callback_data="ep_bio_del")])
-    buttons.append([InlineKeyboardButton(
-        text=t(lang, "videos_visibility_on" if public
-               else "videos_visibility_off"),
-        callback_data="ep_visibility")])
     buttons.append([InlineKeyboardButton(
         text=t(lang, "back_profile_btn"), callback_data="myprofile")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -1263,12 +1381,6 @@ async def on_edit_profile_action(query: CallbackQuery) -> None:
     elif action == "ep_bio_del":
         db.set_bio(user_id, None)
         notice = t(lang, "edit_bio_deleted")
-    elif action == "ep_visibility":
-        row = db.get_user(user_id) or {}
-        public = not _videos_public(row)
-        db.set_videos_public(user_id, public)
-        notice = t(lang, "visibility_on_done" if public
-                   else "visibility_off_done")
     else:
         await query.answer(t(lang, "invalid_request"), show_alert=True)
         return
