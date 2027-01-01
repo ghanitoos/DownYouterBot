@@ -6,11 +6,53 @@ Telethon session file; this module never prompts interactively.
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from config import Settings
+
+# Upload stall watchdog: no uploaded bytes for this long means the
+# connection is dead. Slow-but-moving uploads are never cut.
+UPLOAD_STALL_TIMEOUT_SECONDS = 180.0
+UPLOAD_CONNECT_TIMEOUT_SECONDS = 60.0
+
+
+class UploadStalledError(RuntimeError):
+    """No upload progress for too long (network timeout)."""
+
+    def __init__(self, message: str = "upload stalled: network timeout"):
+        super().__init__(message)
+
+
+async def _await_with_stall_watchdog(coro, activity: dict,
+                                    stall_timeout: float):
+    """Await coro, cancelling it if activity['at'] stops advancing.
+
+    activity is updated by the progress callback: {"at": monotonic,
+    "current": bytes}. Only zero progress for the whole window counts
+    as stalled.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=1.0)
+            if task in done:
+                return task.result()
+            if time.monotonic() - activity["at"] > stall_timeout:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise UploadStalledError()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        raise
 
 
 def _telethon_proxy():
@@ -73,6 +115,7 @@ def _pick_channel(settings: Settings) -> tuple[int, Path | None, list]:
 async def upload_to_channel(
     settings: Settings, file_path: Path, caption: str | None,
     progress_cb=None, title: str | None = None, performer: str | None = None,
+    stall_timeout: float = UPLOAD_STALL_TIMEOUT_SECONDS,
 ) -> tuple[int, int]:
     """Upload file to a randomly picked cache channel.
 
@@ -134,30 +177,63 @@ async def upload_to_channel(
     if not session_path.exists() and not Path(str(session_path) + ".session").exists():
         raise RuntimeError(f"Telethon session file not found: {session_path}")
 
-    client = TelegramClient(
-        str(session_path),
-        int(settings.telethon_api_id),  # type: ignore[arg-type]
-        settings.telethon_api_hash,  # type: ignore[arg-type]
-        proxy=_telethon_proxy(),
-    )
-    await client.connect()
-    try:
-        if not await client.is_user_authorized():
-            raise RuntimeError("Telethon session is not authorized; log in once to create it")
-        channel, channels_file, channels = _pick_channel(settings)
-        msg = await client.send_file(
-            channel, str(file_path), caption=caption,
-            attributes=attributes, supports_streaming=True,
-            progress_callback=progress_cb,
-        )
-        if channels_file is not None:
-            import json
-            import time
+    # One automatic retry on a stalled upload, with a fresh connection
+    # (and a freshly picked cache channel). Other errors propagate at
+    # once so the caller can fall back / report them.
+    for attempt in range(2):
+        activity = {"at": time.monotonic(), "current": 0}
 
-            for entry in channels:
-                if int(entry["id"]) == channel:
-                    entry["last_upload"] = time.time()
-            channels_file.write_text(json.dumps(channels, ensure_ascii=False, indent=1))
-        return channel, int(msg.id)
-    finally:
-        await client.disconnect()
+        async def _watched_progress(current: int, total: int) -> None:
+            if current != activity["current"]:
+                activity["current"] = current
+                activity["at"] = time.monotonic()
+            if progress_cb is not None:
+                result = progress_cb(current, total)
+                if inspect.isawaitable(result):
+                    await result
+
+        client = TelegramClient(
+            str(session_path),
+            int(settings.telethon_api_id),  # type: ignore[arg-type]
+            settings.telethon_api_hash,  # type: ignore[arg-type]
+            proxy=_telethon_proxy(),
+            connection_retries=2,
+            retry_delay=2,
+            timeout=20,
+        )
+        try:
+            await asyncio.wait_for(
+                client.connect(), timeout=UPLOAD_CONNECT_TIMEOUT_SECONDS)
+            if not await asyncio.wait_for(
+                    client.is_user_authorized(),
+                    timeout=UPLOAD_CONNECT_TIMEOUT_SECONDS):
+                raise RuntimeError(
+                    "Telethon session is not authorized; log in once to create it")
+            channel, channels_file, channels = _pick_channel(settings)
+            activity["at"] = time.monotonic()
+            msg = await _await_with_stall_watchdog(
+                client.send_file(
+                    channel, str(file_path), caption=caption,
+                    attributes=attributes, supports_streaming=True,
+                    progress_callback=_watched_progress,
+                ),
+                activity, stall_timeout)
+            if channels_file is not None:
+                import json
+
+                for entry in channels:
+                    if int(entry["id"]) == channel:
+                        entry["last_upload"] = time.time()
+                channels_file.write_text(
+                    json.dumps(channels, ensure_ascii=False, indent=1))
+            return channel, int(msg.id)
+        except UploadStalledError:
+            if attempt == 1:
+                raise
+            await asyncio.sleep(2)
+        finally:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=10)
+            except Exception:
+                pass
+    raise AssertionError("unreachable")  # pragma: no cover

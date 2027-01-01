@@ -10,9 +10,9 @@ def fa_number(value: int | float) -> str:
     return str(value).translate(_FA_DIGITS)
 
 
-def local_number(lang: str, value: int | float) -> str:
+def local_number(lang: str, value: int | float | str) -> str:
     """Persian digits for fa; Latin digits for every other language."""
-    return fa_number(value) if lang == "fa" else str(value)
+    return fa_number(value) if lang == "fa" else str(value)  # type: ignore[arg-type]
 
 
 def progress_bar(percent: float, width: int = 14) -> str:
@@ -77,6 +77,7 @@ def render_status(
     eta: float | int | None = None,
     lang: str = "fa",
     stages: tuple[str, ...] | None = None,
+    elapsed: float | int | None = None,
 ) -> str:
     # Modern card layout: title, divider, one stage per line (no RTL wrap
     # mess), a clean block bar, then stats each on its own line.
@@ -111,4 +112,9 @@ def render_status(
             stats.append("⏱ " + t(lang, "eta_label", eta=eta_text))
     if stats:
         lines.append("   ".join(stats))
+    if elapsed is not None:
+        elapsed_text = format_duration(max(1, int(elapsed))) or "0:01"
+        lines.append("🕐 " + t(
+            lang, "elapsed_label",
+            elapsed=local_number(lang, elapsed_text)))
     return "\n".join(lines)

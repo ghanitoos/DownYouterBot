@@ -2004,16 +2004,27 @@ def _friendly_error(source: str, text: str, lang: str) -> str:
         return t(lang, "error_forbidden")
     if "too large" in lowered or "max_filesize" in lowered or "file is larger" in lowered:
         return t(lang, "error_too_large")
-    if "timed out" in lowered or "timeout" in lowered or "network" in lowered:
+    if ("timed out" in lowered or "timeout" in lowered
+            or "network" in lowered or "stalled" in lowered):
         return t(lang, "error_network")
     return t(lang, "error_generic")
 
 
 class ProgressReporter:
-    """Edits one status message with stage + progress, throttled."""
+    """Edits one status message with stage + progress, throttled.
+
+    A heartbeat re-edits the card every HEARTBEAT_SECONDS with the
+    elapsed time even when the percent is frozen, so the user can see
+    the bot is alive (and for how long) instead of staring at a card
+    that looks stuck. Edits happen only when the text actually
+    changes, staying well inside Telegram's edit limits.
+    """
+
+    HEARTBEAT_SECONDS = 30.0
 
     def __init__(self, message: Message, title: str, lang: str = "en",
-                 kind: str = "video"):
+                 kind: str = "video",
+                 heartbeat_seconds: float | None = None):
         self.message = message
         self.title = title
         self.lang = lang
@@ -2025,9 +2036,35 @@ class ProgressReporter:
         self._last_edit = 0.0
         self._last_percent: float | None = None
         self._last_text = ""
+        self._started_at = time.monotonic()
+        self._state: dict = {"stage": "info"}
+        self._heartbeat_seconds = (
+            heartbeat_seconds if heartbeat_seconds is not None
+            else self.HEARTBEAT_SECONDS)
+        self._heartbeat_task: asyncio.Task | None = None
+
+    def start_heartbeat(self) -> None:
+        if self._heartbeat_task is None:
+            self._heartbeat_task = asyncio.ensure_future(self._heartbeat())
+
+    def stop(self) -> None:
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            self._heartbeat_task = None
+
+    async def _heartbeat(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self._heartbeat_seconds)
+                await self.update(**self._state, force=True)
+        except asyncio.CancelledError:
+            pass
 
     async def update(self, stage: str, percent=None, downloaded=None,
                      total=None, speed=None, eta=None, force: bool = False) -> None:
+        self._state = {"stage": stage, "percent": percent,
+                       "downloaded": downloaded, "total": total,
+                       "speed": speed, "eta": eta}
         now = time.monotonic()
         if not force:
             if now - self._last_edit < 2.0:
@@ -2035,7 +2072,10 @@ class ProgressReporter:
                     return
                 if abs(percent - self._last_percent) < 5:
                     return
-        text = render_status(self.title, stage, percent, downloaded, total, speed, eta, lang=self.lang, stages=self.stages)
+        text = render_status(
+            self.title, stage, percent, downloaded, total, speed, eta,
+            lang=self.lang, stages=self.stages,
+            elapsed=now - self._started_at)
         if text == self._last_text:
             return
         self._last_text = text
@@ -2238,6 +2278,7 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
     duration = int(info["duration"]) if info.get("duration") else None
     meta = _meta_from(info, source)
     reporter = ProgressReporter(status, title, lang, kind=kind)
+    reporter.start_heartbeat()
     path: Path | None = None
     try:
         db.upsert_user(user_id, language=lang)
@@ -2324,11 +2365,14 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
         return True
     except Exception as exc:  # noqa: BLE001 - report to user, log details
         logger.exception("download failed for %s@%s", media_id, cache_quality)
+        reporter.stop()
         _delete_local(path)
         await _edit_safe(status, _friendly_error(source, str(exc), lang))
         if raise_on_error:
             raise
         return False
+    finally:
+        reporter.stop()
 
 
 @router.callback_query(lambda c: bool(c.data) and c.data.startswith("again|"))
