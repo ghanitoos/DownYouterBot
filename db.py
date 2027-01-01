@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS users (
     last_seen_at TEXT NOT NULL,
     blocked_at  TEXT,
     phone       TEXT,
-    referred_by INTEGER
+    referred_by INTEGER,
+    custom_file_limit INTEGER,
+    custom_size_limit_mb INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
     media_id       TEXT NOT NULL,
@@ -167,7 +169,9 @@ class Database:
     # existing databases upgrade in place without losing history.
     _EXTRA_COLUMNS = {
         "users": {"phone": "TEXT", "blocked_at": "TEXT",
-                  "referred_by": "INTEGER"},
+                  "referred_by": "INTEGER",
+                  "custom_file_limit": "INTEGER",
+                  "custom_size_limit_mb": "INTEGER"},
         "cache": {"uploader": "TEXT", "duration": "INTEGER",
                   "source": "TEXT", "upload_date": "TEXT",
                   "size_bytes": "INTEGER"},
@@ -352,6 +356,47 @@ class Database:
             return int(self._conn.execute(
                 "SELECT COUNT(*) FROM users WHERE referred_by=?",
                 (user_id,)).fetchone()[0])
+
+    # -- per-user custom daily limits (set by an admin) ---------------------
+    # NULL means "no custom limit" (base + referral bonus applies);
+    # -1 means unlimited for that dimension; otherwise the value is the
+    # exact daily cap (files, or megabytes) replacing base + bonus.
+    def get_custom_limits(self, user_id: int) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT custom_file_limit, custom_size_limit_mb "
+                "FROM users WHERE user_id=?", (user_id,)).fetchone()
+        if row is None:
+            return {"custom_file_limit": None,
+                    "custom_size_limit_mb": None}
+        return {"custom_file_limit": row[0],
+                "custom_size_limit_mb": row[1]}
+
+    def set_custom_file_limit(self, user_id: int,
+                              value: int | None) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET custom_file_limit=? WHERE user_id=?",
+                (value, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_custom_size_limit_mb(self, user_id: int,
+                                 value: int | None) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET custom_size_limit_mb=? WHERE user_id=?",
+                (value, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def clear_custom_limits(self, user_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET custom_file_limit=NULL, "
+                "custom_size_limit_mb=NULL WHERE user_id=?", (user_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # -- contacts (built from the referral relationship) -------------------
     # A user's contacts are the people they invited plus the person who

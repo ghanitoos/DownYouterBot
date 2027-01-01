@@ -310,25 +310,58 @@ def _referral_bonus(friends: int) -> tuple[int, int, int]:
             level * REFERRAL_MB_PER_LEVEL)
 
 
+# Per-user custom daily limits set by an admin (db users columns):
+# None = no custom limit for that dimension, -1 = unlimited, otherwise
+# the exact cap, replacing base + referral bonus for that dimension.
+CUSTOM_UNLIMITED = -1
+
+
 def _effective_limits(user_id: int | None = None,
                       friends: int | None = None) -> dict:
-    """A user's real daily limits: base settings plus referral bonus."""
+    """A user's real daily limits.
+
+    Base settings plus referral bonus, unless an admin set a custom
+    limit for that dimension (then the custom value wins; -1 stored in
+    the database means unlimited and is reported here as None).
+    """
     if friends is None:
         friends = db.referral_count(user_id) if user_id is not None else 0
     level, bonus_files, bonus_mb = _referral_bonus(friends)
     needed = None
     if level < REFERRAL_MAX_LEVEL:
         needed = (level + 1) * REFERRAL_FRIENDS_PER_LEVEL - friends
+    custom = (db.get_custom_limits(user_id) if user_id is not None
+              else {"custom_file_limit": None,
+                    "custom_size_limit_mb": None})
+    custom_files = custom.get("custom_file_limit")
+    custom_mb = custom.get("custom_size_limit_mb")
+    if custom_files is None:
+        file_limit: int | None = _daily_file_limit() + bonus_files
+    elif custom_files == CUSTOM_UNLIMITED:
+        file_limit = None
+    else:
+        file_limit = int(custom_files)
+    if custom_mb is None:
+        size_limit_mb: int | None = _daily_size_limit_mb() + bonus_mb
+    elif custom_mb == CUSTOM_UNLIMITED:
+        size_limit_mb = None
+    else:
+        size_limit_mb = int(custom_mb)
     return {
         "friends": friends,
         "level": level,
         "bonus_files": bonus_files,
         "bonus_mb": bonus_mb,
         "friends_to_next": needed,
-        "file_limit": _daily_file_limit() + bonus_files,
-        "size_limit_mb": _daily_size_limit_mb() + bonus_mb,
-        "size_limit_bytes": (_daily_size_limit_mb() + bonus_mb)
-        * 1024 * 1024,
+        "custom_file_limit": custom_files,
+        "custom_size_limit_mb": custom_mb,
+        "has_custom": custom_files is not None or custom_mb is not None,
+        "file_unlimited": file_limit is None,
+        "size_unlimited": size_limit_mb is None,
+        "file_limit": file_limit,
+        "size_limit_mb": size_limit_mb,
+        "size_limit_bytes": (size_limit_mb * 1024 * 1024
+                             if size_limit_mb is not None else None),
     }
 
 
@@ -359,14 +392,20 @@ def _profile_view(user_id: int, lang: str,
     if admin:
         lines.append(t(lang, "profile_limit_admin_line"))
     else:
-        lines.append(t(lang, "profile_limit_line",
-                       size=_format_size(size_limit, lang),
-                       files=local_number(lang, file_limit)))
+        size_text = (t(lang, "profile_unlimited") if size_limit is None
+                     else _format_size(size_limit, lang))
+        files_text = (t(lang, "profile_unlimited") if file_limit is None
+                      else local_number(lang, file_limit))
+        lines.append(t(
+            lang,
+            "profile_limit_custom_line" if limits["has_custom"]
+            else "profile_limit_line",
+            size=size_text, files=files_text))
     link = _referral_link(user_id)
     lines.append(t(lang, "profile_referral_line", link=link))
     lines.append(t(lang, "profile_friends_line",
                    count=local_number(lang, stats["referrals"])))
-    if not admin:
+    if not admin and not limits["has_custom"]:
         reward = {
             "level": local_number(lang, limits["level"]),
             "files": local_number(lang, limits["bonus_files"]),
@@ -385,21 +424,34 @@ def _profile_view(user_id: int, lang: str,
         lines.append(f"📀 {local_number(lang, today['files'])} "
                      f"{t(lang, 'profile_files_word')}")
     else:
-        lines.append(f"📲 {_format_size(today['bytes'], lang)} / "
-                     f"{_format_size(size_limit, lang)}")
-        lines.append(progress_bar(
-            today["bytes"] / size_limit * 100 if size_limit else 100,
-            width=10))
-        lines.append(f"📀 {local_number(lang, today['files'])} / "
-                     f"{local_number(lang, file_limit)} "
-                     f"{t(lang, 'profile_files_word')}")
-        lines.append(progress_bar(
-            today["files"] / file_limit * 100 if file_limit else 100,
-            width=10))
+        if size_limit is None:
+            lines.append(f"📲 {_format_size(today['bytes'], lang)} / "
+                         f"{t(lang, 'profile_unlimited')}")
+        else:
+            lines.append(f"📲 {_format_size(today['bytes'], lang)} / "
+                         f"{_format_size(size_limit, lang)}")
+            lines.append(progress_bar(
+                today["bytes"] / size_limit * 100 if size_limit else 100,
+                width=10))
+        if file_limit is None:
+            lines.append(f"📀 {local_number(lang, today['files'])} / "
+                         f"{t(lang, 'profile_unlimited')} "
+                         f"{t(lang, 'profile_files_word')}")
+        else:
+            lines.append(f"📀 {local_number(lang, today['files'])} / "
+                         f"{local_number(lang, file_limit)} "
+                         f"{t(lang, 'profile_files_word')}")
+            lines.append(progress_bar(
+                today["files"] / file_limit * 100 if file_limit else 100,
+                width=10))
         lines.append(t(
             lang, "profile_remaining",
-            files=local_number(lang, max(0, file_limit - today["files"])),
-            size=_format_size(max(0, size_limit - today["bytes"]), lang)))
+            files=(t(lang, "profile_unlimited") if file_limit is None
+                   else local_number(
+                       lang, max(0, file_limit - today["files"]))),
+            size=(t(lang, "profile_unlimited") if size_limit is None
+                  else _format_size(
+                      max(0, size_limit - today["bytes"]), lang))))
     lines.append("")
     for bucket in ("youtube", "tiktok", "instagram", "others"):
         lines.append(f"⚡️ {source_label(lang, bucket)}: "
@@ -417,10 +469,14 @@ def _profile_view(user_id: int, lang: str,
             lines.append(f"     🎧 {t(lang, 'audio')}: "
                          f"{_format_size(total['youtube_audio'], lang)}")
     if not admin:
-        full = (today["files"] >= file_limit
-                or today["bytes"] >= size_limit)
-        near = (today["files"] >= file_limit * 0.75
-                or today["bytes"] >= size_limit * 0.75)
+        full = ((file_limit is not None
+                 and today["files"] >= file_limit)
+                or (size_limit is not None
+                    and today["bytes"] >= size_limit))
+        near = ((file_limit is not None
+                 and today["files"] >= file_limit * 0.75)
+                or (size_limit is not None
+                    and today["bytes"] >= size_limit * 0.75))
         if full:
             lines += ["", t(lang, "profile_limit_full_hint")]
         elif near:
@@ -767,6 +823,15 @@ def _contacts_view(user_id: int, lang: str, page: int = 0):
                      else "contact_invited")
         lines.append(f"👤 {_contact_label(row, lang)} — {relation}")
     buttons = []
+    if _is_admin(user_id):
+        # Admins can tap a contact to see usage and set that user's
+        # custom daily limit; regular users keep the plain list.
+        lines += ["", "👑 روی هر مخاطب بزن تا مصرف و سقف روزانه‌اش را "
+                      "ببینی و تغییر بدهی."]
+        buttons = [[InlineKeyboardButton(
+            text=f"👤 {_contact_label(row, lang)}",
+            callback_data=f"adm_contact|{row['user_id']}")]
+            for row in chunk]
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(
@@ -1100,11 +1165,14 @@ def _limit_status(user_id: int,
         return None
     limits = _effective_limits(user_id)
     usage = db.usage_today(user_id)
-    if usage["files"] >= limits["file_limit"]:
+    if limits["file_limit"] is not None \
+            and usage["files"] >= limits["file_limit"]:
         return "files"
-    if usage["bytes"] >= limits["size_limit_bytes"]:
+    if limits["size_limit_bytes"] is not None \
+            and usage["bytes"] >= limits["size_limit_bytes"]:
         return "size"
-    if approx_size and usage["bytes"] + approx_size > \
+    if approx_size and limits["size_limit_bytes"] is not None \
+            and usage["bytes"] + approx_size > \
             limits["size_limit_bytes"]:
         return "too_big"
     return None
@@ -1120,9 +1188,9 @@ def _limit_message(lang: str, user_id: int | None = None,
     limits = _effective_limits(user_id)
     if reason == "size":
         text = t(lang, "daily_size_limit_reached",
-                 limit=_format_size(limits["size_limit_bytes"], lang))
+                 limit=_format_size(limits["size_limit_bytes"] or 0, lang))
     elif reason == "too_big":
-        remaining = limits["size_limit_bytes"]
+        remaining = limits["size_limit_bytes"] or 0
         if user_id is not None:
             remaining -= db.usage_today(user_id)["bytes"]
         text = t(lang, "daily_size_too_big",
@@ -1130,9 +1198,15 @@ def _limit_message(lang: str, user_id: int | None = None,
                  remaining=_format_size(max(0, remaining), lang))
     else:
         text = t(lang, "daily_file_limit_reached",
-                 limit=local_number(lang, limits["file_limit"]))
-    # While there is still room to grow, point at the invite reward.
+                 limit=local_number(lang, limits["file_limit"] or 0))
+    # While there is still room to grow, point at the invite reward —
+    # unless the blocked dimension has a custom admin-set limit, where
+    # inviting friends would not change it.
+    custom_blocked = (
+        limits["custom_file_limit"] is not None if reason == "files"
+        else limits["custom_size_limit_mb"] is not None)
     if user_id is not None and not _is_admin(user_id) \
+            and not custom_blocked \
             and limits["friends_to_next"] is not None:
         text += "\n" + t(lang, "referral_limit_hint")
     return text
@@ -1177,11 +1251,13 @@ async def _notify_referrer(bot: Bot, referrer_id: int) -> None:
                  count=local_number(lang, friends))
         if _referral_level(friends) > _referral_level(friends - 1):
             limits = _effective_limits(referrer_id, friends=friends)
-            text += "\n" + t(
-                lang, "referral_level_up_notice",
-                level=local_number(lang, limits["level"]),
-                files=local_number(lang, limits["file_limit"]),
-                size=_format_size(limits["size_limit_bytes"], lang))
+            if not limits["has_custom"]:
+                text += "\n" + t(
+                    lang, "referral_level_up_notice",
+                    level=local_number(lang, limits["level"]),
+                    files=local_number(lang, limits["file_limit"] or 0),
+                    size=_format_size(
+                        limits["size_limit_bytes"] or 0, lang))
         await bot.send_message(referrer_id, text)
     except Exception:
         logger.info("referral notice to %s not delivered", referrer_id)
@@ -1362,6 +1438,9 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
         username = f"@{row['username']}" if row.get("username") else "—"
         phone = row.get("phone") or "—"
         blocked = " • 🚫 بلاک" if row.get("blocked_at") else ""
+        if row.get("custom_file_limit") is not None or \
+                row.get("custom_size_limit_mb") is not None:
+            blocked += " • 🎚 سقف اختصاصی"
         lines.append(
             f"• {_user_label(row)}{blocked}\n"
             f"   🆔 {row['user_id']} • {username} • 📱 {phone}\n"
@@ -1393,6 +1472,214 @@ def _admin_users_view(sort: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+# -- per-user custom daily limit (admin) -------------------------------------
+# From the contacts list (admins only) or the admin panel user page, an
+# admin opens a user and sets an exact daily cap for files and/or size,
+# or unlimited, or clears it back to base + referral bonus.
+
+_CUSTOM_FILE_OPTIONS = (2, 4, 10, 20, 50)
+_CUSTOM_SIZE_OPTIONS_MB = (100, 500, 1024, 2048, 5120)
+_AWAITING_CUSTOM_LIMIT: dict[int, tuple[int, str, float]] = {}
+_AWAITING_CUSTOM_TTL = 300  # seconds
+
+
+def _files_limit_fa(limits: dict) -> str:
+    if limits["file_limit"] is None:
+        return "نامحدود ♾️"
+    return f"{limits['file_limit']} فایل"
+
+
+def _size_limit_fa(limits: dict) -> str:
+    if limits["size_limit_bytes"] is None:
+        return "نامحدود ♾️"
+    return _format_size(limits["size_limit_bytes"], "fa")
+
+
+def _limit_source_fa(limits: dict) -> str:
+    parts = []
+    if limits["custom_file_limit"] is not None:
+        parts.append("تعداد فایل: تنظیم اختصاصی ادمین 🎚")
+    if limits["custom_size_limit_mb"] is not None:
+        parts.append("حجم: تنظیم اختصاصی ادمین 🎚")
+    if not parts:
+        if limits["level"] > 0:
+            return (f"سقف پایه + پاداش دعوت (سطح {limits['level']}: "
+                    f"+{limits['bonus_files']} فایل • "
+                    f"+{limits['bonus_mb']} مگ)")
+        return "سقف پایه"
+    if limits["custom_file_limit"] is None or \
+            limits["custom_size_limit_mb"] is None:
+        parts.append("بقیه: سقف پایه + پاداش دعوت")
+    return " • ".join(parts)
+
+
+def _admin_user_limit_view(user_id: int, notice: str = ""):
+    """One user's usage + effective limit + custom-limit buttons."""
+    stats = db.get_user_stats(user_id)
+    if stats is None:
+        return ("ℹ️ این کاربر پیدا نشد.",
+                InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="⬅️ بازگشت به مخاطب‌ها",
+                        callback_data="contacts|0")]]))
+    limits = _effective_limits(
+        user_id, friends=stats.get("referral_count", 0))
+    username = f"@{stats['username']}" if stats.get("username") else "—"
+    lines = [f"👤 {_user_label(stats)}"]
+    if notice:
+        lines += ["", notice]
+    lines += [
+        f"🆔 آیدی: {user_id} • یوزرنیم: {username}",
+    ]
+    if stats.get("blocked_at"):
+        lines.append("🚫 ربات را بلاک کرده است")
+    usage = db.usage_today(user_id)
+    lines.append(
+        f"☀️ مصرف امروز: {usage['files']} فایل • "
+        f"{_format_size(usage['bytes'], 'fa')}")
+    lines.append(
+        f"🔐 سقف مؤثر روزانه: {_files_limit_fa(limits)} • "
+        f"{_size_limit_fa(limits)}")
+    lines.append(f"منشأ سقف: {_limit_source_fa(limits)}")
+    buttons = []
+    if _is_admin(user_id):
+        lines += ["", "👑 این کاربر ادمین است و سقف روزانه ندارد؛ "
+                      "تنظیم سقف اختصاصی روی ادمین اعمال نمی‌شود."]
+    else:
+        buttons.append([InlineKeyboardButton(
+            text="🎚 تغییر تعداد فایل روزانه",
+            callback_data=f"adm_cl_files|{user_id}")])
+        buttons.append([InlineKeyboardButton(
+            text="🎚 تغییر حجم روزانه",
+            callback_data=f"adm_cl_size|{user_id}")])
+        if limits["has_custom"]:
+            buttons.append([InlineKeyboardButton(
+                text="↩️ بازگرداندن به حالت عادی (پایه + پاداش دعوت)",
+                callback_data=f"adm_cl_reset|{user_id}")])
+    buttons.append([
+        InlineKeyboardButton(text="👥 مخاطب‌ها",
+                             callback_data="contacts|0"),
+        InlineKeyboardButton(text="⬅️ کاربران پنل",
+                             callback_data="adm_users|total|0"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _admin_custom_files_view(user_id: int):
+    limits = _effective_limits(user_id)
+    lines = [
+        "🎚 تعداد فایل روزانه",
+        "",
+        f"👤 {_admin_display(user_id)}",
+        f"سقف فعلی: {_files_limit_fa(limits)} "
+        f"({_limit_source_fa(limits)})",
+        "",
+        "تعداد جدید را انتخاب کن یا عدد دلخواه بفرست:",
+    ]
+    current = limits["custom_file_limit"]
+    row = [InlineKeyboardButton(
+        text=f"{'✅ ' if current == value else ''}{value} فایل",
+        callback_data=f"adm_cl_setf|{user_id}|{value}")
+        for value in _CUSTOM_FILE_OPTIONS]
+    buttons = [row[:3], row[3:] + [InlineKeyboardButton(
+        text=f"{'✅ ' if current == CUSTOM_UNLIMITED else ''}نامحدود ♾️",
+        callback_data=f"adm_cl_setf|{user_id}|{CUSTOM_UNLIMITED}")]]
+    buttons.append([InlineKeyboardButton(
+        text="✏️ عدد دلخواه",
+        callback_data=f"adm_cl_customf|{user_id}")])
+    buttons.append([InlineKeyboardButton(
+        text="⬅️ بازگشت", callback_data=f"adm_contact|{user_id}")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _admin_custom_size_view(user_id: int):
+    limits = _effective_limits(user_id)
+    lines = [
+        "🎚 حجم روزانه",
+        "",
+        f"👤 {_admin_display(user_id)}",
+        f"سقف فعلی: {_size_limit_fa(limits)} "
+        f"({_limit_source_fa(limits)})",
+        "",
+        "حجم جدید را انتخاب کن یا عدد دلخواه بفرست:",
+    ]
+    current = limits["custom_size_limit_mb"]
+    labels = {100: "۱۰۰ مگ", 500: "۵۰۰ مگ", 1024: "۱ گیگ",
+              2048: "۲ گیگ", 5120: "۵ گیگ"}
+    row = [InlineKeyboardButton(
+        text=f"{'✅ ' if current == value else ''}{labels[value]}",
+        callback_data=f"adm_cl_sets|{user_id}|{value}")
+        for value in _CUSTOM_SIZE_OPTIONS_MB]
+    buttons = [row[:3], row[3:] + [InlineKeyboardButton(
+        text=f"{'✅ ' if current == CUSTOM_UNLIMITED else ''}نامحدود ♾️",
+        callback_data=f"adm_cl_sets|{user_id}|{CUSTOM_UNLIMITED}")]]
+    buttons.append([InlineKeyboardButton(
+        text="✏️ عدد دلخواه",
+        callback_data=f"adm_cl_customs|{user_id}")])
+    buttons.append([InlineKeyboardButton(
+        text="⬅️ بازگشت", callback_data=f"adm_contact|{user_id}")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _normalize_digits(text: str) -> str:
+    table = {}
+    for i in range(10):
+        table[ord("۰۱۲۳۴۵۶۷۸۹"[i])] = str(i)
+        table[ord("٠١٢٣٤٥٦٧٨٩"[i])] = str(i)
+    return text.translate(table)
+
+
+def _parse_custom_file_limit(text: str) -> int | None:
+    """Admin-typed file cap: a positive integer (or «نامحدود»)."""
+    value = _normalize_digits((text or "").strip().lower())
+    if value in ("نامحدود", "unlimited", "∞"):
+        return CUSTOM_UNLIMITED
+    if not re.fullmatch(r"\d{1,6}", value):
+        return None
+    number = int(value)
+    return number if 1 <= number <= 100000 else None
+
+
+def _parse_custom_size_limit_mb(text: str) -> int | None:
+    """Admin-typed size cap in MB.
+
+    Accepts a bare number (megabytes) or a number with a unit:
+    750, 750MB, 750 مگ, 2GB, ۲ گیگ, ۱٫۵ گیگابایت, 1.5gb.
+    """
+    value = _normalize_digits((text or "").strip().lower())
+    if value in ("نامحدود", "unlimited", "∞"):
+        return CUSTOM_UNLIMITED
+    value = value.replace("٫", ".").replace(",", ".").replace("‌", "")
+    match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*"
+        r"(gb|g|گیگابایت|گیگ|mb|m|مگابایت|مگ|kb|k|کیلوبایت|کیلو)?",
+        value)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2) or "mb"
+    if unit in ("gb", "g", "گیگابایت", "گیگ"):
+        mb = amount * 1024
+    elif unit in ("kb", "k", "کیلوبایت", "کیلو"):
+        mb = amount / 1024
+    else:
+        mb = amount
+    result = int(round(mb))
+    return result if 1 <= result <= 1024 * 1024 else None
+
+
+def _awaiting_custom_limit(user_id: int | None):
+    if user_id is None:
+        return None
+    entry = _AWAITING_CUSTOM_LIMIT.get(user_id)
+    if entry is None:
+        return None
+    if time.time() > entry[2]:
+        _AWAITING_CUSTOM_LIMIT.pop(user_id, None)
+        return None
+    return entry
+
+
 def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
     stats = db.get_user_stats(user_id)
     rows, total = db.list_downloads(user_id, ADMIN_PAGE_SIZE,
@@ -1418,9 +1705,9 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
             user_id, friends=stats.get("referral_count", 0))
         lines.append(
             f"☀️ امروز: {stats['today_downloads']} از "
-            f"{limits['file_limit']} فایل • "
+            f"{_files_limit_fa(limits)} • "
             f"{_format_size(stats.get('today_bytes', 0), 'fa')} از "
-            f"{_format_size(limits['size_limit_bytes'], 'fa')}")
+            f"{_size_limit_fa(limits)}")
         lines.append(f"🎁 دوستان دعوت‌شده: "
                      f"{stats.get('referral_count', 0)}"
                      + (f" • دعوت‌کننده: {stats['referred_by']}"
@@ -1428,8 +1715,9 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
         lines.append(
             f"🏆 سطح پاداش دعوت: {limits['level']} "
             f"(+{limits['bonus_files']} فایل • +{limits['bonus_mb']} مگ) • "
-            f"سقف مؤثر روزانه: {limits['file_limit']} فایل • "
-            f"{limits['size_limit_mb']} مگابایت")
+            f"سقف مؤثر روزانه: {_files_limit_fa(limits)} • "
+            f"{_size_limit_fa(limits)}")
+        lines.append(f"منشأ سقف: {_limit_source_fa(limits)}")
     lines.append("")
     buttons = []
     if total == 0:
@@ -1453,6 +1741,10 @@ def _admin_user_downloads_view(user_id: int, page: int, notice: str = ""):
             text="قدیمی‌ترها ➡️", callback_data=f"adm_user|{user_id}|{page + 1}"))
     if nav:
         buttons.append(nav)
+    if stats and not _is_admin(user_id):
+        buttons.append([InlineKeyboardButton(
+            text="🎚 تنظیم سقف روزانه‌ی این کاربر",
+            callback_data=f"adm_contact|{user_id}")])
     buttons.append([InlineKeyboardButton(
         text="⬅️ بازگشت به کاربران", callback_data="adm_users|total|0")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -1555,12 +1847,14 @@ async def on_admin_callback(query: CallbackQuery) -> None:
     if action == "adm_home":
         _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
         _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
+        _AWAITING_CUSTOM_LIMIT.pop(query.from_user.id, None)
         await _admin_edit(query, _admin_home_view())
     elif action == "adm_admins":
         _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
         await _admin_edit(query, _admin_admins_view())
     elif action == "adm_admin_add":
         _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
+        _AWAITING_CUSTOM_LIMIT.pop(query.from_user.id, None)
         _AWAITING_ADMIN_ID[query.from_user.id] = time.time() + _AWAITING_ADMIN_TTL
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ انصراف", callback_data="adm_admins")],
@@ -1609,6 +1903,7 @@ async def on_admin_callback(query: CallbackQuery) -> None:
         await _admin_edit(query, _admin_subs_view(query.from_user.id))
     elif action == "adm_sub_add":
         _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
+        _AWAITING_CUSTOM_LIMIT.pop(query.from_user.id, None)
         _AWAITING_SUB_CHANNEL[query.from_user.id] = (
             time.time() + _AWAITING_SUB_TTL)
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -1655,6 +1950,101 @@ async def on_admin_callback(query: CallbackQuery) -> None:
         user_id = int(parts[1]) if parts[1].lstrip("-").isdigit() else 0
         page = int(parts[2]) if parts[2].isdigit() else 0
         await _admin_edit(query, _admin_user_downloads_view(user_id, max(0, page)))
+    elif action == "adm_contact" and len(parts) == 2 \
+            and parts[1].lstrip("-").isdigit():
+        _AWAITING_CUSTOM_LIMIT.pop(query.from_user.id, None)
+        await _admin_edit(query, _admin_user_limit_view(int(parts[1])))
+    elif action == "adm_cl_files" and len(parts) == 2 \
+            and parts[1].lstrip("-").isdigit():
+        target_id = int(parts[1])
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(target_id))
+        else:
+            await _admin_edit(query, _admin_custom_files_view(target_id))
+    elif action == "adm_cl_size" and len(parts) == 2 \
+            and parts[1].lstrip("-").isdigit():
+        target_id = int(parts[1])
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(target_id))
+        else:
+            await _admin_edit(query, _admin_custom_size_view(target_id))
+    elif action == "adm_cl_setf" and len(parts) == 3 \
+            and parts[1].lstrip("-").isdigit() \
+            and parts[2].lstrip("-").isdigit():
+        target_id, value = int(parts[1]), int(parts[2])
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                "⛔ سقف اختصاصی روی ادمین اعمال نمی‌شود."))
+        elif value == CUSTOM_UNLIMITED or value in _CUSTOM_FILE_OPTIONS:
+            db.set_custom_file_limit(target_id, value)
+            limits = _effective_limits(target_id)
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                f"✅ سقف تعداد فایل روزانه شد: {_files_limit_fa(limits)}"))
+        else:
+            await _admin_edit(query, _admin_custom_files_view(target_id))
+    elif action == "adm_cl_sets" and len(parts) == 3 \
+            and parts[1].lstrip("-").isdigit() \
+            and parts[2].lstrip("-").isdigit():
+        target_id, value = int(parts[1]), int(parts[2])
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                "⛔ سقف اختصاصی روی ادمین اعمال نمی‌شود."))
+        elif value == CUSTOM_UNLIMITED or \
+                value in _CUSTOM_SIZE_OPTIONS_MB:
+            db.set_custom_size_limit_mb(target_id, value)
+            limits = _effective_limits(target_id)
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                f"✅ سقف حجم روزانه شد: {_size_limit_fa(limits)}"))
+        else:
+            await _admin_edit(query, _admin_custom_size_view(target_id))
+    elif action in ("adm_cl_customf", "adm_cl_customs") \
+            and len(parts) == 2 and parts[1].lstrip("-").isdigit():
+        target_id = int(parts[1])
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                "⛔ سقف اختصاصی روی ادمین اعمال نمی‌شود."))
+        else:
+            kind = "files" if action == "adm_cl_customf" else "size"
+            _AWAITING_ADMIN_ID.pop(query.from_user.id, None)
+            _AWAITING_SUB_CHANNEL.pop(query.from_user.id, None)
+            _AWAITING_CUSTOM_LIMIT[query.from_user.id] = (
+                target_id, kind, time.time() + _AWAITING_CUSTOM_TTL)
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="❌ انصراف",
+                    callback_data=f"adm_contact|{target_id}")],
+            ])
+            if kind == "files":
+                prompt = (
+                    "✏️ عدد دلخواه — تعداد فایل روزانه\n\n"
+                    f"برای {_admin_display(target_id)} چند فایل در روز؟\n"
+                    "عدد را در پیام بعدی بفرست (مثلاً ۷ یا 15)، "
+                    "یا «نامحدود» بنویس.")
+            else:
+                prompt = (
+                    "✏️ عدد دلخواه — حجم روزانه\n\n"
+                    f"برای {_admin_display(target_id)} چقدر حجم در روز؟\n"
+                    "در پیام بعدی بفرست؛ مثلاً 750 یا 750MB یا ۲ گیگ "
+                    "یا ۱٫۵ گیگابایت، یا «نامحدود» بنویس.")
+            await _admin_edit(query, (prompt, keyboard))
+    elif action == "adm_cl_reset" and len(parts) == 2 \
+            and parts[1].lstrip("-").isdigit():
+        target_id = int(parts[1])
+        _AWAITING_CUSTOM_LIMIT.pop(query.from_user.id, None)
+        if _is_admin(target_id):
+            await _admin_edit(query, _admin_user_limit_view(target_id))
+        else:
+            db.clear_custom_limits(target_id)
+            limits = _effective_limits(target_id)
+            await _admin_edit(query, _admin_user_limit_view(
+                target_id,
+                "↩️ سقف اختصاصی پاک شد؛ حالا سقف عادی اعمال می‌شود: "
+                f"{_files_limit_fa(limits)} • {_size_limit_fa(limits)}"))
     elif action == "adm_del" and len(parts) == 4:
         download_id = int(parts[1]) if parts[1].isdigit() else 0
         user_id = int(parts[2]) if parts[2].lstrip("-").isdigit() else 0
@@ -1749,6 +2139,58 @@ async def receive_new_admin_id(message: Message) -> None:
         notice = f"✅ {_admin_display(new_id)} به ادمین‌ها اضافه شد."
     text_out, keyboard = _admin_admins_view(notice)
     await message.reply(text_out, reply_markup=keyboard)
+
+
+@router.message(lambda m: bool(m.text) and not m.text.startswith("/")
+                and _awaiting_custom_limit(
+                    m.from_user.id if m.from_user else None) is not None)
+async def receive_custom_limit(message: Message) -> None:
+    """Next message from an admin typing a custom daily limit."""
+    user = message.from_user
+    if user is None or not _is_admin(user.id):
+        _AWAITING_CUSTOM_LIMIT.pop(user.id if user else 0, None)
+        return
+    entry = _awaiting_custom_limit(user.id)
+    if entry is None:
+        return
+    target_id, kind, _expiry = entry
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ انصراف",
+                              callback_data=f"adm_contact|{target_id}")],
+    ])
+    if _is_admin(target_id):
+        _AWAITING_CUSTOM_LIMIT.pop(user.id, None)
+        text, kb = _admin_user_limit_view(
+            target_id, "⛔ سقف اختصاصی روی ادمین اعمال نمی‌شود.")
+        await message.reply(text, reply_markup=kb)
+        return
+    if kind == "files":
+        value = _parse_custom_file_limit(message.text or "")
+        if value is None:
+            await message.reply(
+                "⚠️ عدد معتبر نیست؛ تعداد فایل روزانه را به‌صورت عدد "
+                "صحیح بفرست (مثلاً ۷ یا 15) یا «نامحدود» بنویس، "
+                "یا انصراف را بزن.",
+                reply_markup=keyboard)
+            return  # still waiting for a corrected input
+        db.set_custom_file_limit(target_id, value)
+        notice = (f"✅ سقف تعداد فایل روزانه شد: "
+                  f"{_files_limit_fa(_effective_limits(target_id))}")
+    else:
+        value = _parse_custom_size_limit_mb(message.text or "")
+        if value is None:
+            await message.reply(
+                "⚠️ حجم معتبر نیست؛ مثلاً 750 یا 750MB یا ۲ گیگ یا "
+                "۱٫۵ گیگابایت بفرست، یا «نامحدود» بنویس، "
+                "یا انصراف را بزن.",
+                reply_markup=keyboard)
+            return  # still waiting for a corrected input
+        db.set_custom_size_limit_mb(target_id, value)
+        notice = (f"✅ سقف حجم روزانه شد: "
+                  f"{_size_limit_fa(_effective_limits(target_id))}")
+    _AWAITING_CUSTOM_LIMIT.pop(user.id, None)
+    text, kb = _admin_user_limit_view(target_id, notice)
+    await message.reply(text, reply_markup=kb)
 
 
 # -- YouTube channel subscriptions (admins only) ------------------------------
