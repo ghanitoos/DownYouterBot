@@ -806,7 +806,9 @@ async def on_download_item(query: CallbackQuery) -> None:
 
 # -- contacts & sharing ---------------------------------------------------
 # Contacts come from the referral relationship (invited + inviter, both
-# ways; see db.list_contacts). A downloaded file can be shared with a
+# ways) plus explicit contact_links: an existing user who opens
+# someone's invite link, or a contact added by @username / numeric id
+# (see db.list_contacts). A downloaded file can be shared with a
 # contact right inside the bot: it is re-sent from its Telegram ids,
 # recorded in the recipient's history, and counts toward neither user's
 # daily download limit. Anti-spam: only real contacts, capped per day.
@@ -827,21 +829,30 @@ def _contact_label(row: dict, lang: str) -> str:
     return local_number(lang, row.get("user_id") or "")
 
 
-def _contacts_view(user_id: int, lang: str, page: int = 0):
+def _contacts_view(user_id: int, lang: str, page: int = 0,
+                   notice: str = ""):
     contacts = db.list_contacts(user_id)
     link = _referral_link(user_id)
     invite = InlineKeyboardButton(text=t(lang, "invite_btn"),
                                   url=_invite_share_url(user_id, lang))
+    add_contact = InlineKeyboardButton(
+        text=t(lang, "add_contact_btn"), callback_data="addcontact")
     if not contacts:
-        return (t(lang, "contacts_empty", link=link),
-                InlineKeyboardMarkup(inline_keyboard=[[invite]]))
+        text = t(lang, "contacts_empty", link=link)
+        if notice:
+            text = notice + "\n\n" + text
+        return (text, InlineKeyboardMarkup(
+            inline_keyboard=[[add_contact], [invite]]))
     page = clamp_page(len(contacts), page, CONTACT_PAGE_SIZE)
     chunk = contacts[page * CONTACT_PAGE_SIZE:(page + 1) * CONTACT_PAGE_SIZE]
     lines = [t(lang, "contacts_title",
                count=local_number(lang, len(contacts))), ""]
+    if notice:
+        lines = [notice, ""] + lines
     for row in chunk:
-        relation = t(lang, "contact_inviter" if row.get("relation") == "inviter"
-                     else "contact_invited")
+        relation = t(lang, {"inviter": "contact_inviter",
+                            "invited": "contact_invited"}.get(
+                                row.get("relation"), "contact_linked"))
         lines.append(f"👤 {_contact_label(row, lang)} — {relation}")
     lines += ["", t(lang, "contacts_tap_hint")]
     if _is_admin(user_id):
@@ -860,6 +871,7 @@ def _contacts_view(user_id: int, lang: str, page: int = 0):
             text=t(lang, "next_btn"), callback_data=f"contacts|{page + 1}"))
     if nav:
         buttons.append(nav)
+    buttons.append([add_contact])
     buttons.append([invite])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -869,6 +881,7 @@ async def contacts_cmd(message: Message) -> None:
     user = message.from_user
     if user is None:
         return
+    _AWAITING_ADD_CONTACT.pop(user.id, None)
     lang = _user_lang(user)
     db.upsert_user(user.id, username=user.username,
                    first_name=user.first_name, language=lang)
@@ -878,6 +891,7 @@ async def contacts_cmd(message: Message) -> None:
 
 @router.callback_query(lambda c: c.data == "mycontacts")
 async def on_my_contacts(query: CallbackQuery) -> None:
+    _AWAITING_ADD_CONTACT.pop(query.from_user.id, None)
     await query.answer()
     if query.message:
         lang = _user_lang(query.from_user)
@@ -888,6 +902,7 @@ async def on_my_contacts(query: CallbackQuery) -> None:
 @router.callback_query(
     lambda c: bool(c.data) and c.data.startswith("contacts|"))
 async def on_contacts_page(query: CallbackQuery) -> None:
+    _AWAITING_ADD_CONTACT.pop(query.from_user.id, None)
     try:
         page = max(0, int((query.data or "").split("|", 1)[1]))
     except ValueError:
@@ -896,6 +911,132 @@ async def on_contacts_page(query: CallbackQuery) -> None:
     lang = _user_lang(query.from_user)
     text, keyboard = _contacts_view(query.from_user.id, lang, page)
     await _edit_or_reply(query, text, keyboard)
+
+
+# Adding a contact by @username / numeric id, for people who already
+# use the bot (an invite link only created a contact for brand-new
+# users before contact_links existed).
+_AWAITING_ADD_CONTACT: dict[int, float] = {}
+_AWAITING_ADD_CONTACT_TTL = 300  # seconds
+
+
+def _awaiting_add_contact(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    expiry = _AWAITING_ADD_CONTACT.get(user_id)
+    if expiry is None:
+        return False
+    if time.time() > expiry:
+        _AWAITING_ADD_CONTACT.pop(user_id, None)
+        return False
+    return True
+
+
+def _stored_lang(user_id: int) -> str:
+    lang = languages.get(user_id)
+    if lang in LANGUAGES:
+        return lang
+    row = db.get_user(user_id) or {}
+    return row.get("language") if row.get("language") in LANGUAGES else "en"
+
+
+async def _notify_contact_added(bot: Bot, recipient_id: int,
+                                actor_id: int) -> None:
+    """Tell someone they were added as a contact; failures are silent."""
+    try:
+        lang = _stored_lang(recipient_id)
+        actor = db.get_user(actor_id) or {}
+        await bot.send_message(
+            recipient_id,
+            t(lang, "contact_added_notice",
+              name=_contact_label(actor, lang)))
+    except Exception:
+        logger.info("contact notice to %s not delivered", recipient_id)
+
+
+@router.callback_query(lambda c: c.data == "addcontact")
+async def on_add_contact(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    user_id = query.from_user.id
+    # One pending typed input at a time.
+    _AWAITING_PROFILE_EDIT.pop(user_id, None)
+    for name_ in ("_AWAITING_ADMIN_ID", "_AWAITING_CUSTOM_LIMIT",
+                  "_AWAITING_SUB_CHANNEL"):
+        pending_map = globals().get(name_)
+        if isinstance(pending_map, dict):
+            pending_map.pop(user_id, None)
+    _AWAITING_ADD_CONTACT[user_id] = (
+        time.time() + _AWAITING_ADD_CONTACT_TTL)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(lang, "delete_cancel_btn"),
+                              callback_data="contacts|0")],
+    ])
+    await query.answer()
+    await _edit_or_reply(query, t(lang, "add_contact_prompt"), keyboard)
+
+
+@router.message(lambda m: bool(m.text) and not m.text.startswith("/")
+                and _awaiting_add_contact(
+                    m.from_user.id if m.from_user else None))
+async def receive_add_contact(message: Message) -> None:
+    """Next message: @username or numeric id of an existing bot user."""
+    user = message.from_user
+    if user is None:
+        return
+    lang = _user_lang(user)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(lang, "delete_cancel_btn"),
+                              callback_data="contacts|0")],
+    ])
+    raw = (message.text or "").strip()
+    # Persian/Arabic digits are fine for a numeric id.
+    digits = raw.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+                                         "01234567890123456789"))
+    target = None
+    if re.fullmatch(r"\d{5,15}", digits):
+        target = db.get_user(int(digits))
+    else:
+        match = re.fullmatch(
+            r"(?:https?://)?(?:t\.me/|@)?([A-Za-z][A-Za-z0-9_]{4,31})",
+            raw)
+        if match:
+            target = db.find_user_by_username(match.group(1))
+        else:
+            await message.reply(t(lang, "add_contact_invalid"),
+                                reply_markup=keyboard)
+            return  # still waiting for a corrected input
+    if target is None:
+        await message.reply(t(lang, "add_contact_not_found"),
+                            reply_markup=keyboard)
+        return
+    if target["user_id"] == user.id:
+        await message.reply(t(lang, "add_contact_self"),
+                            reply_markup=keyboard)
+        return
+    if target.get("blocked_at"):
+        await message.reply(
+            t(lang, "add_contact_blocked",
+              name=_contact_label(target, lang)),
+            reply_markup=keyboard)
+        return
+    db.upsert_user(user.id, username=user.username,
+                   first_name=user.first_name, language=lang)
+    result = db.link_contacts(user.id, target["user_id"])
+    if result not in ("added", "exists"):
+        await message.reply(t(lang, "add_contact_not_found"),
+                            reply_markup=keyboard)
+        return
+    _AWAITING_ADD_CONTACT.pop(user.id, None)
+    name = _contact_label(target, lang)
+    notice = t(lang, "contact_now" if result == "added"
+               else "contact_already", name=name)
+    if result == "added":
+        task = asyncio.create_task(
+            _notify_contact_added(message.bot, target["user_id"], user.id))
+        _notify_tasks.add(task)
+        task.add_done_callback(_notify_tasks.discard)
+    text, kb = _contacts_view(user.id, lang, notice=notice)
+    await message.reply(text, reply_markup=kb)
 
 
 # -- contact profiles, their videos, and editing your own profile ----------
@@ -1509,7 +1650,7 @@ async def on_edit_profile_action(query: CallbackQuery) -> None:
         field = "name" if action == "ep_name" else "bio"
         # One pending typed input at a time.
         for name_ in ("_AWAITING_ADMIN_ID", "_AWAITING_CUSTOM_LIMIT",
-                      "_AWAITING_SUB_CHANNEL"):
+                      "_AWAITING_SUB_CHANNEL", "_AWAITING_ADD_CONTACT"):
             pending_map = globals().get(name_)
             if isinstance(pending_map, dict):
                 pending_map.pop(user_id, None)
@@ -1988,6 +2129,28 @@ async def _notify_referrer(bot: Bot, referrer_id: int) -> None:
         logger.info("referral notice to %s not delivered", referrer_id)
 
 
+async def _notify_contact_link(bot: Bot, user, referrer_id: int,
+                               result: str) -> None:
+    """Feedback for an existing user who opened someone's invite link.
+
+    The opener hears they are contacts now (or already were); the
+    inviter is only notified when the contact is genuinely new.
+    Fire-and-forget: failures never break the /start flow.
+    """
+    try:
+        lang = _user_lang(user)
+        referrer = db.get_user(referrer_id) or {}
+        await bot.send_message(
+            user.id,
+            t(lang, "contact_now" if result == "added"
+              else "contact_already",
+              name=_contact_label(referrer, lang)))
+    except Exception:
+        logger.info("contact link feedback to %s not delivered", user.id)
+    if result == "added":
+        await _notify_contact_added(bot, referrer_id, user.id)
+
+
 def _schedule_referral_notice(bot: Bot, referrer_id: int) -> None:
     task = asyncio.create_task(_notify_referrer(bot, referrer_id))
     _notify_tasks.add(task)
@@ -2023,11 +2186,22 @@ class _AdminNoticeMiddleware(BaseMiddleware):
         status = db.register_user(user.id, username=user.username,
                                   first_name=user.first_name)
         bot = data.get("bot") or getattr(event, "bot", None)
-        if status == "new" and isinstance(event, Message):
+        if isinstance(event, Message):
             referrer = _parse_referral(event.text)
-            if referrer and db.set_referrer(user.id, referrer) \
-                    and bot is not None:
-                _schedule_referral_notice(bot, referrer)
+            if referrer and status == "new":
+                # Brand-new user: referral + reward exactly as before.
+                if db.set_referrer(user.id, referrer) and bot is not None:
+                    _schedule_referral_notice(bot, referrer)
+            elif referrer and referrer != user.id:
+                # Existing user with someone's invite link: they become
+                # contacts, without touching referral count/reward.
+                # Unknown or blocked inviters are ignored silently.
+                result = db.link_contacts(user.id, referrer)
+                if result in ("added", "exists") and bot is not None:
+                    task = asyncio.create_task(
+                        _notify_contact_link(bot, user, referrer, result))
+                    _notify_tasks.add(task)
+                    task.add_done_callback(_notify_tasks.discard)
         if status is None:
             return
         if bot is not None:

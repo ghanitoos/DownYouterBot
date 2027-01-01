@@ -173,6 +173,15 @@ CREATE TABLE IF NOT EXISTS like_notifications (
     created_at TEXT NOT NULL,
     PRIMARY KEY (user_id, media_id, quality, owner_id)
 );
+CREATE TABLE IF NOT EXISTS contact_links (
+    user_a     INTEGER NOT NULL,
+    user_b     INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_a, user_b),
+    CHECK (user_a < user_b)
+);
+CREATE INDEX IF NOT EXISTS idx_contact_links_b
+    ON contact_links(user_b);
 """
 
 
@@ -475,10 +484,13 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
-    # -- contacts (built from the referral relationship) -------------------
-    # A user's contacts are the people they invited plus the person who
-    # invited them, so sharing works both ways. Users who blocked the
-    # bot are excluded; phone numbers are never exposed here.
+    # -- contacts ----------------------------------------------------------
+    # A user's contacts are the people they invited, the person who
+    # invited them, and anyone linked explicitly in contact_links
+    # (an existing user who opened someone's invite link, or a contact
+    # added by @username / numeric id). Sharing works both ways.
+    # Users who blocked the bot are excluded; phone numbers are never
+    # exposed here.
     def list_contacts(self, user_id: int) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
@@ -486,30 +498,83 @@ class Database:
                 SELECT u.user_id, u.username, u.first_name, u.language,
                        u.display_name, u.bio, u.videos_public, u.created_at,
                        CASE WHEN u.referred_by = ? THEN 'invited'
-                            ELSE 'inviter' END AS relation
+                            WHEN u.user_id = (SELECT referred_by FROM users
+                                              WHERE user_id = ?)
+                                THEN 'inviter'
+                            ELSE 'linked' END AS relation
                 FROM users u
                 WHERE u.user_id != ?
                   AND u.blocked_at IS NULL
                   AND (u.referred_by = ?
                        OR u.user_id = (SELECT referred_by FROM users
-                                       WHERE user_id = ?))
+                                       WHERE user_id = ?)
+                       OR EXISTS (SELECT 1 FROM contact_links c
+                                  WHERE (c.user_a = ? AND c.user_b = u.user_id)
+                                     OR (c.user_b = ? AND c.user_a = u.user_id)))
                 ORDER BY relation DESC, COALESCE(u.display_name, u.first_name), u.username, u.user_id
-                """, (user_id, user_id, user_id, user_id)).fetchall()
+                """, (user_id, user_id, user_id, user_id, user_id,
+                      user_id, user_id)).fetchall()
         return [dict(r) for r in rows]
+
+    def _is_contact_locked(self, user_id: int, other_id: int) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM users
+            WHERE user_id = ? AND blocked_at IS NULL
+              AND (referred_by = ?
+                   OR user_id = (SELECT referred_by FROM users
+                                 WHERE user_id = ?)
+                   OR EXISTS (SELECT 1 FROM contact_links c
+                              WHERE (c.user_a = ? AND c.user_b = ?)
+                                 OR (c.user_a = ? AND c.user_b = ?)))
+            """, (other_id, user_id, user_id, user_id, other_id,
+                  other_id, user_id)).fetchone()
+        return row is not None
 
     def is_contact(self, user_id: int, other_id: int) -> bool:
         if not other_id or other_id == user_id:
             return False
         with self._lock:
+            return self._is_contact_locked(user_id, other_id)
+
+    def link_contacts(self, user_id: int, other_id: int) -> str:
+        """Make two existing users contacts of each other.
+
+        Returns 'added', 'exists' (already contacts, via referral or a
+        previous link; no duplicate row), 'self', 'not_found' or
+        'blocked'. This never touches referred_by, so referral counts
+        and rewards only ever grow from genuinely new users.
+        """
+        if not other_id or other_id == user_id:
+            return "self"
+        with self._lock:
+            rows = {r[0]: r[1] for r in self._conn.execute(
+                "SELECT user_id, blocked_at FROM users "
+                "WHERE user_id IN (?, ?)", (user_id, other_id))}
+            if other_id not in rows or user_id not in rows:
+                return "not_found"
+            if rows[other_id] is not None:
+                return "blocked"
+            if self._is_contact_locked(user_id, other_id):
+                return "exists"
+            a, b = sorted((user_id, other_id))
+            self._conn.execute(
+                "INSERT OR IGNORE INTO contact_links"
+                "(user_a, user_b, created_at) VALUES (?, ?, ?)",
+                (a, b, _now()))
+            self._conn.commit()
+            return "added"
+
+    def find_user_by_username(self, username: str) -> dict | None:
+        """Look up a bot user by @username (case-insensitive)."""
+        name = (username or "").strip().lstrip("@")
+        if not name:
+            return None
+        with self._lock:
             row = self._conn.execute(
-                """
-                SELECT 1 FROM users
-                WHERE user_id = ? AND blocked_at IS NULL
-                  AND (referred_by = ?
-                       OR user_id = (SELECT referred_by FROM users
-                                     WHERE user_id = ?))
-                """, (other_id, user_id, user_id)).fetchone()
-        return row is not None
+                "SELECT * FROM users WHERE lower(username) = lower(?)",
+                (name,)).fetchone()
+        return dict(row) if row else None
 
     # -- likes & dislikes --------------------------------------------------
     # A vote belongs to the video itself (media_id + quality), not to

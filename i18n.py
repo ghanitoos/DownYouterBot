@@ -41,7 +41,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Web\n\n"
             "🎬 Qualität wählen oder 🎵 nur Audio (MP3) – direkt in Telegram abspielen.\n"
             "🆓 Kostenloses Tageslimit, das mit eingeladenen Freunden dauerhaft steigt.\n"
-            "👥 Wer über deinen Einladungslink kommt, wird dein Kontakt: Ihr seht eure Videos, könnt 👍🏻/👎 geben, sie zu eurer Liste hinzufügen oder einander schicken.\n"
+            "👥 Wer über deinen Einladungslink kommt, wird dein Kontakt – auch wenn er den Bot schon benutzt: Ihr seht eure Videos, könnt 👍🏻/👎 geben, sie zu eurer Liste hinzufügen oder einander schicken.\n"
             "👤 In deinem Profil kannst du Anzeigename und Bio bearbeiten; unter 📥 findest du deine Downloads."
         ),
         "help": (
@@ -51,7 +51,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "3. Verfolge Download- und Upload-Fortschritt in derselben Nachricht.\n\n"
             "Mehr Funktionen:\n"
             "• 🆓 Kostenloses Tageslimit; mit eingeladenen Freunden steigt es dauerhaft (Link in /profile).\n"
-            "• 👥 Kontakte: Wer über deinen Einladungslink kommt, wird dein Kontakt. Unter /contacts seht ihr eure Videos, könnt 👍🏻/👎 geben, sie zu eurer Liste hinzufügen oder einander schicken.\n"
+            "• 👥 Kontakte: Wer über deinen Einladungslink kommt, wird dein Kontakt – auch wenn er den Bot schon benutzt; unter /contacts kannst du Kontakte auch per @Benutzername hinzufügen. Dort seht ihr eure Videos, könnt 👍🏻/👎 geben, sie zu eurer Liste hinzufügen oder einander schicken.\n"
             "• 👤 /profile: Statistiken, Anzeigename und Bio bearbeiten. 📥 /downloads: deine Liste.\n\n"
             "Hinweise:\n"
             "• Private Videos oder Videos mit Anmeldung können nicht heruntergeladen werden.\n"
@@ -162,10 +162,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "invite_text": "⬇️ Lade Videos von YouTube, Instagram und mehr direkt in Telegram herunter – kostenlos! Probier es aus: {link}",
         "contacts_btn": "👥 Meine Kontakte",
         "cmd_contacts": "👥 Meine Kontakte",
-        "contacts_title": "👥 Deine Kontakte ({count})\nKontakte entstehen durch Einladungen: Wer über deinen Link beitritt, erscheint hier – und du kannst Videos direkt im Bot mit ihnen teilen.",
-        "contacts_empty": "👥 Du hast noch keine Kontakte.\nLade Freunde mit deinem persönlichen Link ein; wer darüber startet, wird dein Kontakt und ihr könnt Videos direkt im Bot teilen:\n{link}",
+        "contacts_title": "👥 Deine Kontakte ({count})\nKontakte entstehen durch Einladungen: Wer über deinen Link kommt, wird dein Kontakt – auch wenn er den Bot schon benutzt. Oder füge jemanden per @Benutzername hinzu.",
+        "contacts_empty": "👥 Du hast noch keine Kontakte.\nLade Freunde mit deinem persönlichen Link ein; wer darüber kommt, wird dein Kontakt – auch wenn er den Bot schon benutzt. Oder füge jemanden per @Benutzername hinzu:\n{link}",
         "contact_inviter": "hat dich eingeladen",
         "contact_invited": "von dir eingeladen",
+        "contact_linked": "Kontakt",
+        "add_contact_btn": "➕ Kontakt hinzufügen",
+        "add_contact_prompt": "➕ Schicke den @Benutzernamen oder die numerische ID der Person, die du als Kontakt hinzufügen möchtest. Sie muss den Bot schon benutzen.",
+        "contact_now": "👥 Du und {name} seid jetzt Kontakte! Ihr könnt eure Videos sehen und teilen.",
+        "contact_added_notice": "👥 {name} wurde zu deinen Kontakten hinzugefügt.",
+        "contact_already": "👥 Du und {name} seid schon Kontakte.",
+        "add_contact_invalid": "⚠️ Das war kein gültiger @Benutzername oder keine numerische ID. Schicke z. B. @username oder 123456789, oder brich ab.",
+        "add_contact_not_found": "😕 Diese Person benutzt den Bot noch nicht. Schicke ihr deinen Einladungslink oder versuche einen anderen @Benutzernamen.",
+        "add_contact_blocked": "😕 {name} hat den Bot blockiert und kann nicht als Kontakt hinzugefügt werden.",
+        "add_contact_self": "🙂 Das bist du selbst! Schicke den @Benutzernamen einer anderen Person.",
         "share_btn": "📤 Mit Kontakt teilen",
         "share_pick_title": "📤 „{title}“ teilen mit:",
         "share_no_contacts": "👥 Du hast noch keine Kontakte zum Teilen.\nLade Freunde mit deinem Link ein; wer darüber startet, wird dein Kontakt:\n{link}",
@@ -224,7 +234,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Web\n\n"
             "🎬 Pick a quality or 🎵 audio only (MP3) – play it right in Telegram.\n"
             "🆓 A free daily limit that grows for good when you invite friends.\n"
-            "👥 Anyone who joins with your invite link becomes your contact: you can see each other's videos, 👍🏻/👎 them, add them to your list, or send them to each other.\n"
+            "👥 Anyone who opens your invite link becomes your contact, even if they already use the bot: you can see each other's videos, 👍🏻/👎 them, add them to your list, or send them to each other.\n"
             "👤 Edit your display name and bio in your profile; find your videos under 📥 My downloads."
         ),
         "help": (
@@ -234,7 +244,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "3. Watch download and upload progress in the same message.\n\n"
             "More features:\n"
             "• 🆓 A free daily limit that grows for good when you invite friends (link in /profile).\n"
-            "• 👥 Contacts: anyone who joins with your invite link becomes your contact. In /contacts you can see each other's videos, 👍🏻/👎 them, add them to your list, or send them to each other.\n"
+            "• 👥 Contacts: anyone who opens your invite link becomes your contact, even if they already use the bot; in /contacts you can also add contacts by @username. There you can see each other's videos, 👍🏻/👎 them, add them to your list, or send them to each other.\n"
             "• 👤 /profile: stats, edit your display name and bio. 📥 /downloads: your list.\n\n"
             "Notes:\n"
             "• Private videos or videos that require sign-in can't be downloaded.\n"
@@ -345,10 +355,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "invite_text": "⬇️ Download videos from YouTube, Instagram and more right in Telegram – free! Try it: {link}",
         "contacts_btn": "👥 My contacts",
         "cmd_contacts": "👥 My contacts",
-        "contacts_title": "👥 Your contacts ({count})\nContacts come from invites: anyone who joins with your link appears here, and you can share videos with them right inside the bot.",
-        "contacts_empty": "👥 You have no contacts yet.\nInvite friends with your personal link; anyone who starts through it becomes your contact and you can share videos inside the bot:\n{link}",
+        "contacts_title": "👥 Your contacts ({count})\nContacts come from invites: anyone who opens your link becomes your contact, even if they already use the bot. Or add someone by @username.",
+        "contacts_empty": "👥 You have no contacts yet.\nInvite friends with your personal link; anyone who opens it becomes your contact, even if they already use the bot. Or add someone by @username:\n{link}",
         "contact_inviter": "invited you",
         "contact_invited": "invited by you",
+        "contact_linked": "contact",
+        "add_contact_btn": "➕ Add contact",
+        "add_contact_prompt": "➕ Send the @username or numeric ID of the person you want to add as a contact. They must already use the bot.",
+        "contact_now": "👥 You and {name} are contacts now! You can see and share each other's videos.",
+        "contact_added_notice": "👥 {name} was added to your contacts.",
+        "contact_already": "👥 You and {name} are already contacts.",
+        "add_contact_invalid": "⚠️ That was not a valid @username or numeric ID. Send e.g. @username or 123456789, or cancel.",
+        "add_contact_not_found": "😕 This person does not use the bot yet. Send them your invite link, or try another @username.",
+        "add_contact_blocked": "😕 {name} has blocked the bot and cannot be added as a contact.",
+        "add_contact_self": "🙂 That is you! Send someone else's @username.",
         "share_btn": "📤 Share with contact",
         "share_pick_title": "📤 Share “{title}” with:",
         "share_no_contacts": "👥 You have no contacts to share with yet.\nInvite friends with your link; anyone who starts through it becomes your contact:\n{link}",
@@ -407,7 +427,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "▶️ یوتیوب  📸 اینستاگرام  📘 فیس‌بوک  🌐 وب\n\n"
             "🎬 کیفیت را انتخاب کن یا 🎵 فقط صدا (MP3) بگیر؛ ویدیو مستقیم در تلگرام پخش می‌شود.\n"
             "🆓 سقف روزانه رایگان است و با دعوت دوستان برای همیشه بیشتر می‌شود.\n"
-            "👥 هر کسی با لینک دعوتت وارد شود مخاطبت می‌شود؛ ویدیوهای همدیگر را می‌بینید، 👍🏻/👎 می‌کنید، به لیست خودتان اضافه می‌کنید یا برای هم می‌فرستید.\n"
+            "👥 هر کسی با لینک دعوتت وارد شود مخاطبت می‌شود، حتی اگر از قبل ربات را داشته باشد؛ ویدیوهای همدیگر را می‌بینید، 👍🏻/👎 می‌کنید، به لیست خودتان اضافه می‌کنید یا برای هم می‌فرستید.\n"
             "👤 در پروفایلت نام نمایشی و بیویت را ویرایش کن؛ ویدیوهایت در 📥 دانلودهای من است."
         ),
         "help": (
@@ -417,7 +437,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "۳. پیشرفت دانلود و آپلود را در همان پیام ببین.\n\n"
             "قابلیت‌های دیگر:\n"
             "• 🆓 سقف روزانه رایگان است و با دعوت دوستان برای همیشه بیشتر می‌شود (لینک دعوت در /profile).\n"
-            "• 👥 مخاطب‌ها: هر کسی با لینک دعوتت وارد شود مخاطبت می‌شود. در /contacts ویدیوهای همدیگر را می‌بینید، 👍🏻/👎 می‌کنید، به لیست خودتان اضافه می‌کنید یا برای هم می‌فرستید.\n"
+            "• 👥 مخاطب‌ها: هر کسی با لینک دعوتت وارد شود مخاطبت می‌شود، حتی اگر از قبل ربات را داشته باشد؛ در /contacts می‌توانی با @یوزرنیم هم مخاطب اضافه کنی. آنجا ویدیوهای همدیگر را می‌بینید، 👍🏻/👎 می‌کنید، به لیست خودتان اضافه می‌کنید یا برای هم می‌فرستید.\n"
             "• 👤 /profile: آمار و ویرایش نام نمایشی و بیو. 📥 /downloads: لیست ویدیوهایت.\n\n"
             "نکته‌ها:\n"
             "• ویدیوهای خصوصی یا نیازمند ورود به حساب، قابل دانلود نیستند.\n"
@@ -528,10 +548,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "invite_text": "⬇️ ویدیوهای یوتیوب، اینستاگرام و بقیه را مستقیم در تلگرام دانلود کن؛ رایگان! امتحانش کن: {link}",
         "contacts_btn": "👥 مخاطب‌های من",
         "cmd_contacts": "👥 مخاطب‌های من",
-        "contacts_title": "👥 مخاطب‌های تو ({count})\nمخاطب‌ها از دعوت ساخته می‌شوند: هر کس با لینک تو وارد شود اینجا می‌آید و می‌توانی داخل خود ربات ویدیو با او به اشتراک بگذاری.",
-        "contacts_empty": "👥 هنوز مخاطبی نداری.\nبا لینک شخصی‌ات دوستان را دعوت کن؛ هر کس با آن استارت کند مخاطبت می‌شود و می‌توانید داخل ربات ویدیو به اشتراک بگذارید:\n{link}",
+        "contacts_title": "👥 مخاطب‌های تو ({count})\nمخاطب‌ها از دعوت ساخته می‌شوند: هر کس با لینک تو وارد شود مخاطبت می‌شود، حتی اگر از قبل ربات را داشته باشد. یا با @یوزرنیم کسی را اضافه کن.",
+        "contacts_empty": "👥 هنوز مخاطبی نداری.\nبا لینک شخصی‌ات دوستان را دعوت کن؛ هر کس با آن وارد شود مخاطبت می‌شود، حتی اگر از قبل ربات را داشته باشد. یا با @یوزرنیم کسی را اضافه کن:\n{link}",
         "contact_inviter": "تو را دعوت کرده",
         "contact_invited": "دعوت‌شده‌ی تو",
+        "contact_linked": "مخاطب",
+        "add_contact_btn": "➕ افزودن مخاطب",
+        "add_contact_prompt": "➕ @یوزرنیم یا آیدی عددی کسی را که می‌خواهی مخاطبت شود بفرست. باید از قبل از ربات استفاده کند.",
+        "contact_now": "👥 حالا تو و {name} مخاطب هم هستید! می‌توانید ویدیوهای همدیگر را ببینید و به اشتراک بگذارید.",
+        "contact_added_notice": "👥 {name} به مخاطب‌هایت اضافه شد.",
+        "contact_already": "👥 تو و {name} از قبل مخاطب هم هستید.",
+        "add_contact_invalid": "⚠️ این @یوزرنیم یا آیدی عددی معتبر نیست. مثلاً @username یا 123456789 بفرست یا انصراف را بزن.",
+        "add_contact_not_found": "😕 این شخص هنوز از ربات استفاده نمی‌کند. لینک دعوتت را برایش بفرست یا @یوزرنیم دیگری را امتحان کن.",
+        "add_contact_blocked": "😕 {name} ربات را بلاک کرده و نمی‌شود مخاطبش کرد.",
+        "add_contact_self": "🙂 این خودتی! @یوزرنیم یک نفر دیگر را بفرست.",
         "share_btn": "📤 اشتراک با مخاطب",
         "share_pick_title": "📤 «{title}» با چه کسی به اشتراک گذاشته شود؟",
         "share_no_contacts": "👥 هنوز مخاطبی برای اشتراک‌گذاری نداری.\nبا لینکت دوستان را دعوت کن؛ هر کس با آن استارت کند مخاطبت می‌شود:\n{link}",
@@ -590,7 +620,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "▶️ YouTube  📸 Instagram  📘 Facebook  🌐 Веб\n\n"
             "🎬 Выберите качество или 🎵 только аудио (MP3) – видео играет прямо в Telegram.\n"
             "🆓 Бесплатный дневной лимит, который навсегда растёт с приглашёнными друзьями.\n"
-            "👥 Кто придёт по вашей ссылке-приглашению, станет вашим контактом: вы видите видео друг друга, ставите 👍🏻/👎, добавляете в свой список или отправляете друг другу.\n"
+            "👥 Кто откроет вашу ссылку-приглашение, станет вашим контактом, даже если уже пользуется ботом: вы видите видео друг друга, ставите 👍🏻/👎, добавляете в свой список или отправляете друг другу.\n"
             "👤 В профиле можно изменить имя и био; ваши видео – в 📥 «Мои загрузки»."
         ),
         "help": (
@@ -600,7 +630,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "3. Следите за прогрессом скачивания и загрузки в том же сообщении.\n\n"
             "Другие возможности:\n"
             "• 🆓 Бесплатный дневной лимит, который навсегда растёт с приглашёнными друзьями (ссылка в /profile).\n"
-            "• 👥 Контакты: кто придёт по вашей ссылке-приглашению, станет вашим контактом. В /contacts вы видите видео друг друга, ставите 👍🏻/👎, добавляете в свой список или отправляете друг другу.\n"
+            "• 👥 Контакты: кто откроет вашу ссылку-приглашение, станет вашим контактом, даже если уже пользуется ботом; в /contacts можно также добавить контакт по @имени. Там вы видите видео друг друга, ставите 👍🏻/👎, добавляете в свой список или отправляете друг другу.\n"
             "• 👤 /profile: статистика, имя и био. 📥 /downloads: ваш список.\n\n"
             "Примечания:\n"
             "• Приватные видео и видео, требующие входа в аккаунт, скачать нельзя.\n"
@@ -711,10 +741,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "invite_text": "⬇️ Скачивайте видео с YouTube, Instagram и других сайтов прямо в Telegram – бесплатно! Попробуйте: {link}",
         "contacts_btn": "👥 Мои контакты",
         "cmd_contacts": "👥 Мои контакты",
-        "contacts_title": "👥 Ваши контакты ({count})\nКонтакты появляются из приглашений: кто присоединится по вашей ссылке, появится здесь, и вы сможете делиться видео прямо в боте.",
-        "contacts_empty": "👥 У вас пока нет контактов.\nПригласите друзей по вашей личной ссылке; кто запустит бота по ней, станет вашим контактом, и вы сможете делиться видео в боте:\n{link}",
+        "contacts_title": "👥 Ваши контакты ({count})\nКонтакты появляются из приглашений: кто откроет вашу ссылку, станет вашим контактом, даже если уже пользуется ботом. Или добавьте кого-нибудь по @имени.",
+        "contacts_empty": "👥 У вас пока нет контактов.\nПригласите друзей по вашей личной ссылке; кто откроет её, станет вашим контактом, даже если уже пользуется ботом. Или добавьте кого-нибудь по @имени:\n{link}",
         "contact_inviter": "пригласил(а) вас",
         "contact_invited": "приглашён вами",
+        "contact_linked": "контакт",
+        "add_contact_btn": "➕ Добавить контакт",
+        "add_contact_prompt": "➕ Отправьте @имя пользователя или числовой ID человека, которого хотите добавить в контакты. Он уже должен пользоваться ботом.",
+        "contact_now": "👥 Теперь вы с {name} контакты! Вы можете видеть и делиться видео друг друга.",
+        "contact_added_notice": "👥 {name} добавлен(а) в ваши контакты.",
+        "contact_already": "👥 Вы с {name} уже контакты.",
+        "add_contact_invalid": "⚠️ Это не похоже на @имя пользователя или числовой ID. Отправьте, например, @username или 123456789, или отмените.",
+        "add_contact_not_found": "😕 Этот человек ещё не пользуется ботом. Отправьте ему вашу ссылку-приглашение или попробуйте другое @имя.",
+        "add_contact_blocked": "😕 {name} заблокировал(а) бота, добавить в контакты нельзя.",
+        "add_contact_self": "🙂 Это вы сами! Отправьте @имя другого человека.",
         "share_btn": "📤 Поделиться с контактом",
         "share_pick_title": "📤 Поделиться «{title}» с:",
         "share_no_contacts": "👥 У вас пока нет контактов, чтобы делиться.\nПригласите друзей по вашей ссылке; кто запустит бота по ней, станет вашим контактом:\n{link}",
@@ -773,7 +813,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "▶️ يوتيوب  📸 إنستغرام  📘 فيسبوك  🌐 الويب\n\n"
             "🎬 اختر الجودة أو 🎵 الصوت فقط (MP3)، ويعمل الفيديو داخل تيليجرام.\n"
             "🆓 حد يومي مجاني يكبر دائمًا كلما دعوت أصدقاء.\n"
-            "👥 من ينضم برابط دعوتك يصبح من جهات اتصالك: ترون فيديوهات بعضكم، وتقيّمونها 👍🏻/👎، وتضيفونها إلى قائمتكم أو ترسلونها لبعضكم.\n"
+            "👥 من يفتح رابط دعوتك يصبح من جهات اتصالك، حتى لو كان يستخدم البوت مسبقًا: ترون فيديوهات بعضكم، وتقيّمونها 👍🏻/👎، وتضيفونها إلى قائمتكم أو ترسلونها لبعضكم.\n"
             "👤 عدّل اسمك ونبذتك في ملفك الشخصي، وفيديوهاتك في 📥 تنزيلاتي."
         ),
         "help": (
@@ -783,7 +823,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "٣. تابع تقدم التنزيل والرفع في نفس الرسالة.\n\n"
             "مزايا أخرى:\n"
             "• 🆓 حد يومي مجاني يكبر دائمًا كلما دعوت أصدقاء (رابط الدعوة في /profile).\n"
-            "• 👥 جهات الاتصال: من ينضم برابط دعوتك يصبح من جهات اتصالك. في /contacts ترون فيديوهات بعضكم، وتقيّمونها 👍🏻/👎، وتضيفونها إلى قائمتكم أو ترسلونها لبعضكم.\n"
+            "• 👥 جهات الاتصال: من يفتح رابط دعوتك يصبح من جهات اتصالك، حتى لو كان يستخدم البوت مسبقًا؛ وفي /contacts يمكنك أيضًا إضافة جهات اتصال عبر @اسم المستخدم. هناك ترون فيديوهات بعضكم، وتقيّمونها 👍🏻/👎، وتضيفونها إلى قائمتكم أو ترسلونها لبعضكم.\n"
             "• 👤 /profile: الإحصائيات وتعديل الاسم والنبذة. 📥 /downloads: قائمتك.\n\n"
             "ملاحظات:\n"
             "• لا يمكن تنزيل الفيديوهات الخاصة أو التي تتطلب تسجيل الدخول.\n"
@@ -894,10 +934,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "invite_text": "⬇️ نزّل فيديوهات يوتيوب وإنستغرام وغيرها مباشرة في تيليجرام – مجانًا! جرّبه: {link}",
         "contacts_btn": "👥 جهات اتصالي",
         "cmd_contacts": "👥 جهات اتصالي",
-        "contacts_title": "👥 جهات اتصالك ({count})\nتأتي جهات الاتصال من الدعوات: كل من ينضم عبر رابطك يظهر هنا، ويمكنك مشاركة الفيديوهات معه داخل البوت مباشرة.",
-        "contacts_empty": "👥 ليس لديك جهات اتصال بعد.\nادعُ أصدقاءك برابطك الشخصي؛ كل من يبدأ عبره يصبح جهة اتصال لديك ويمكنكما مشاركة الفيديوهات داخل البوت:\n{link}",
+        "contacts_title": "👥 جهات اتصالك ({count})\nتأتي جهات الاتصال من الدعوات: كل من يفتح رابطك يصبح جهة اتصال لديك، حتى لو كان يستخدم البوت مسبقًا. أو أضف شخصًا عبر @اسم المستخدم.",
+        "contacts_empty": "👥 ليس لديك جهات اتصال بعد.\nادعُ أصدقاءك برابطك الشخصي؛ كل من يفتحه يصبح جهة اتصال لديك، حتى لو كان يستخدم البوت مسبقًا. أو أضف شخصًا عبر @اسم المستخدم:\n{link}",
         "contact_inviter": "دعاك",
         "contact_invited": "دعوته أنت",
+        "contact_linked": "جهة اتصال",
+        "add_contact_btn": "➕ إضافة جهة اتصال",
+        "add_contact_prompt": "➕ أرسل @اسم المستخدم أو المعرف الرقمي للشخص الذي تريد إضافته كجهة اتصال. يجب أن يستخدم البوت مسبقًا.",
+        "contact_now": "👥 أصبحت أنت و{name} جهتي اتصال الآن! يمكنكما رؤية فيديوهات بعضكما ومشاركتها.",
+        "contact_added_notice": "👥 أُضيف {name} إلى جهات اتصالك.",
+        "contact_already": "👥 أنت و{name} جهتا اتصال مسبقًا.",
+        "add_contact_invalid": "⚠️ هذا ليس @اسم مستخدم أو معرفًا رقميًا صالحًا. أرسل مثلًا @username أو 123456789، أو ألغِ.",
+        "add_contact_not_found": "😕 هذا الشخص لا يستخدم البوت بعد. أرسل له رابط دعوتك أو جرّب @اسمًا آخر.",
+        "add_contact_blocked": "😕 حظر {name} البوت ولا يمكن إضافته كجهة اتصال.",
+        "add_contact_self": "🙂 هذا أنت! أرسل @اسم شخص آخر.",
         "share_btn": "📤 مشاركة مع جهة اتصال",
         "share_pick_title": "📤 مشاركة «{title}» مع:",
         "share_no_contacts": "👥 ليس لديك جهات اتصال للمشاركة بعد.\nادعُ أصدقاءك برابطك؛ كل من يبدأ عبره يصبح جهة اتصال لديك:\n{link}",
