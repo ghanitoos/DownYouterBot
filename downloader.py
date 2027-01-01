@@ -228,7 +228,7 @@ def _extract_metadata_sync(settings: Settings, url: str) -> dict | None:
 # YouTube gets longer: its player-client fallback chain (plus the PO
 # token provider) legitimately takes a while on this ~10 Mbps link,
 # and a slow-but-healthy lookup must not be cut.
-METADATA_TIMEOUT_SECONDS = 45.0
+METADATA_TIMEOUT_SECONDS = 30.0
 YOUTUBE_METADATA_TIMEOUT_SECONDS = 90.0
 
 

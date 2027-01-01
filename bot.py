@@ -3532,7 +3532,7 @@ async def catch_link(message: Message) -> None:
     await _process_link(message, url, _user_lang(user))
 
 
-FETCHING_HEARTBEAT_SECONDS = 30.0
+FETCHING_HEARTBEAT_SECONDS = 10.0
 
 
 async def _fetching_heartbeat(status: Message, lang: str, source: str,
@@ -3557,6 +3557,24 @@ async def _fetching_heartbeat(status: Message, lang: str, source: str,
                 await _edit_safe(status, text)
     except asyncio.CancelledError:
         pass
+    except Exception:  # noqa: BLE001 - heartbeat must never kill the flow
+        logger.exception("fetching heartbeat failed")
+
+
+async def _stop_heartbeat(task: asyncio.Task) -> None:
+    """Cancel a heartbeat task; its failure must never break the flow.
+
+    Awaiting a heartbeat that died on a network error used to raise
+    here, before the final edit, leaving the user staring at the
+    frozen "fetching info… 0:01" message forever.
+    """
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001
+        logger.exception("fetching heartbeat ended with an error")
 
 
 async def _process_link(message: Message, url: str, lang: str) -> None:
@@ -3582,11 +3600,21 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
     # failure path edits the message into a clear localized error.
     # Facebook share links are resolved inside that child process
     # (yt-dlp rejects /share/… URLs) and come back as _resolved_url.
+    # Independent overall cap on top of the per-attempt caps inside
+    # extract_metadata: whatever happens in there, this handler
+    # reaches the quality menu or a clear error, never a frozen
+    # "fetching info" message. Instagram/Facebook/generic get
+    # 2 x 30 s attempts + retry delay; YouTube 2 x 90 s.
+    overall_cap = 200.0 if source == "youtube" else 75.0
+    logger.info("metadata fetch started source=%s", source)
     try:
-        info = await extract_metadata(settings, url)
+        info = await asyncio.wait_for(
+            extract_metadata(settings, url), timeout=overall_cap)
     except (asyncio.TimeoutError, TimeoutError):
-        heartbeat.cancel()
-        await heartbeat
+        await _stop_heartbeat(heartbeat)
+        logger.warning(
+            "metadata fetch timed out source=%s after %.0fs",
+            source, time.monotonic() - started_at)
         # Instagram/Facebook going silent is almost always the login
         # wall; other sources get the plain network error.
         await _edit_final(status, _friendly_error(
@@ -3595,13 +3623,14 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
             else t(lang, "error_network"))
         return
     except Exception as exc:  # noqa: BLE001 - friendly error, log details
-        heartbeat.cancel()
-        await heartbeat
+        await _stop_heartbeat(heartbeat)
         logger.exception("metadata fetch failed for %s link", source)
         await _edit_final(status, _friendly_error(source, str(exc), lang))
         return
-    heartbeat.cancel()
-    await heartbeat
+    await _stop_heartbeat(heartbeat)
+    logger.info(
+        "metadata fetch done source=%s ok=%s in %.1fs",
+        source, info is not None, time.monotonic() - started_at)
     if info is not None:
         url = info.pop("_resolved_url", None) or url
     media_id = make_media_id(url, source)
@@ -3723,6 +3752,8 @@ class ProgressReporter:
                 await self.update(**self._state, force=True)
         except asyncio.CancelledError:
             pass
+        except Exception:  # noqa: BLE001
+            logger.exception("progress heartbeat failed")
 
     async def update(self, stage: str, percent=None, downloaded=None,
                      total=None, speed=None, eta=None, force: bool = False) -> None:
@@ -3769,10 +3800,14 @@ class ProgressReporter:
 async def _edit_safe(message: Message, text: str) -> None:
     try:
         await message.edit_text(text)
-    except TelegramRetryAfter:
-        pass  # flood limit: skip this update, the next one will land
-    except TelegramBadRequest:
-        pass  # not modified / message gone
+    except TelegramRetryAfter as exc:
+        # flood limit: skip this update, the next one will land
+        logger.info("status edit flood-limited, retry after %ss",
+                    exc.retry_after)
+    except TelegramBadRequest as exc:
+        logger.info("status edit rejected: %s", exc)
+    except Exception:  # noqa: BLE001 - a progress edit must never crash
+        logger.exception("status edit failed")
 
 
 async def _edit_final(message: Message, text: str) -> None:
@@ -3782,14 +3817,29 @@ async def _edit_final(message: Message, text: str) -> None:
     a TelegramRetryAfter the user is left staring at "fetching info…"
     forever, which is exactly the stuck message users reported.
     """
-    for _ in range(3):
+    for attempt in range(3):
         try:
             await message.edit_text(text)
             return
         except TelegramRetryAfter as exc:
+            logger.info("final edit flood-limited, retry after %ss",
+                        exc.retry_after)
             await asyncio.sleep(min(max(exc.retry_after, 1), 35))
-        except TelegramBadRequest:
-            return  # not modified / message gone
+        except TelegramBadRequest as exc:
+            # Not modified is fine; anything else (message gone, can't
+            # be edited) must not leave the frozen status as the last
+            # word -- send the final text as a fresh message instead.
+            if "not modified" in str(exc).lower():
+                return
+            logger.warning("final edit rejected: %s", exc)
+            break
+        except Exception:  # noqa: BLE001 - network etc.: retry, then send
+            logger.exception("final edit failed (attempt %s)", attempt + 1)
+            await asyncio.sleep(2)
+    try:
+        await message.answer(text)
+    except Exception:  # noqa: BLE001
+        logger.exception("final message could not be delivered")
 
 
 def _file_id_of(message) -> str | None:
