@@ -1107,7 +1107,6 @@ def _contact_profile_view(viewer_id: int, owner_id: int, lang: str,
         usage = db.usage_today(owner_id)
         lines += [
             "",
-            f"🆔 آیدی: {owner_id}",
             f"☀️ مصرف امروز: {usage['files']} فایل • "
             f"{_format_size(usage['bytes'], 'fa')}",
             f"🔐 سقف مؤثر روزانه: {_files_limit_fa(limits)} • "
