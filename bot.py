@@ -597,7 +597,7 @@ def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
             (row["media_id"], str(row["quality"])), (0, 0))
         votes = ""
         if likes or dislikes:
-            votes = (f"  ❤️ {local_number(lang, likes)}"
+            votes = (f"  👍🏻 {local_number(lang, likes)}"
                      f" • 👎 {local_number(lang, dislikes)}")
         lines.append(f"{number}. " + list_item_text(row, lang) + votes)
         buttons.append([
@@ -1382,9 +1382,9 @@ async def on_contact_video_vote(query: CallbackQuery) -> None:
     status = await _vote_profile_item(
         query.bot, query.from_user.id, owner_id, download_id, desired)
     if status in ("liked", "unliked", "disliked", "undisliked"):
-        await query.answer({"liked": "❤️", "unliked": "🤍",
+        await query.answer({"liked": "👍🏻", "unliked": "👍🏻",
                             "disliked": "👎",
-                            "undisliked": "👍"}[status])
+                            "undisliked": "👍🏻"}[status])
         _status, text, keyboard = _contact_video_page(
             query.from_user.id, owner_id, download_id, lang, page)
         if keyboard is not None:
@@ -1412,7 +1412,7 @@ async def on_contact_video_like(query: CallbackQuery) -> None:
     status = await _like_profile_item(
         query.bot, query.from_user.id, owner_id, download_id)
     if status in ("liked", "unliked"):
-        await query.answer("❤️" if status == "liked" else "🤍")
+        await query.answer("👍🏻")
         _status, text, keyboard = _contact_video_page(
             query.from_user.id, owner_id, download_id, lang, page)
         if keyboard is not None:
