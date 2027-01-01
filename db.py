@@ -57,7 +57,10 @@ CREATE TABLE IF NOT EXISTS users (
     phone       TEXT,
     referred_by INTEGER,
     custom_file_limit INTEGER,
-    custom_size_limit_mb INTEGER
+    custom_size_limit_mb INTEGER,
+    display_name TEXT,
+    bio TEXT,
+    videos_public INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS cache (
     media_id       TEXT NOT NULL,
@@ -171,7 +174,9 @@ class Database:
         "users": {"phone": "TEXT", "blocked_at": "TEXT",
                   "referred_by": "INTEGER",
                   "custom_file_limit": "INTEGER",
-                  "custom_size_limit_mb": "INTEGER"},
+                  "custom_size_limit_mb": "INTEGER",
+                  "display_name": "TEXT", "bio": "TEXT",
+                  "videos_public": "INTEGER NOT NULL DEFAULT 1"},
         "cache": {"uploader": "TEXT", "duration": "INTEGER",
                   "source": "TEXT", "upload_date": "TEXT",
                   "size_bytes": "INTEGER"},
@@ -398,6 +403,35 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # -- editable profile (display name, bio, video visibility) ----------
+    # display_name/bio are NULL until the user sets them; the Telegram
+    # first_name is the default display name. videos_public defaults to
+    # 1 (contacts may see the video list) and the user can switch it off.
+    def set_display_name(self, user_id: int,
+                         value: str | None) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET display_name=? WHERE user_id=?",
+                (value, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_bio(self, user_id: int, value: str | None) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET bio=? WHERE user_id=?",
+                (value, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_videos_public(self, user_id: int, public: bool) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET videos_public=? WHERE user_id=?",
+                (1 if public else 0, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     # -- contacts (built from the referral relationship) -------------------
     # A user's contacts are the people they invited plus the person who
     # invited them, so sharing works both ways. Users who blocked the
@@ -407,6 +441,7 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT u.user_id, u.username, u.first_name, u.language,
+                       u.display_name, u.bio, u.videos_public, u.created_at,
                        CASE WHEN u.referred_by = ? THEN 'invited'
                             ELSE 'inviter' END AS relation
                 FROM users u
@@ -415,7 +450,7 @@ class Database:
                   AND (u.referred_by = ?
                        OR u.user_id = (SELECT referred_by FROM users
                                        WHERE user_id = ?))
-                ORDER BY relation DESC, u.first_name, u.username, u.user_id
+                ORDER BY relation DESC, COALESCE(u.display_name, u.first_name), u.username, u.user_id
                 """, (user_id, user_id, user_id, user_id)).fetchall()
         return [dict(r) for r in rows]
 
@@ -629,7 +664,7 @@ class Database:
         with self._lock:
             return int(self._conn.execute(
                 "SELECT COUNT(*) FROM downloads WHERE user_id=? "
-                "AND COALESCE(origin,'download') != 'share' "
+                "AND COALESCE(origin,'download') NOT IN ('share', 'profile') "
                 "AND created_at>=? AND created_at<?",
                 (user_id, start_iso, end_iso),
             ).fetchone()[0])
@@ -653,7 +688,7 @@ class Database:
             row = self._conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(COALESCE(size_bytes,0)),0) "
                 "FROM downloads WHERE user_id=? "
-                "AND COALESCE(origin,'download') != 'share' "
+                "AND COALESCE(origin,'download') NOT IN ('share', 'profile') "
                 "AND created_at>=? AND created_at<?",
                 (user_id, start, end)).fetchone()
         return {"files": int(row[0]), "bytes": int(row[1])}
@@ -687,7 +722,7 @@ class Database:
                 "SELECT created_at, source, kind, "
                 "COALESCE(size_bytes,0) AS size_bytes FROM downloads "
                 "WHERE user_id=? "
-                "AND COALESCE(origin,'download') != 'share'",
+                "AND COALESCE(origin,'download') NOT IN ('share', 'profile')",
                 (user_id,)).fetchall()
         for row in rows:
             size = int(row["size_bytes"] or 0)
