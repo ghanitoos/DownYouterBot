@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS downloads (
     channel_msg_id INTEGER,
     size_bytes     INTEGER,
     created_at     TEXT NOT NULL,
-    deleted_at     TEXT
+    deleted_at     TEXT,
+    origin         TEXT NOT NULL DEFAULT 'download',
+    shared_from    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_downloads_user_date
     ON downloads(user_id, created_at DESC);
@@ -123,6 +125,16 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_subscriptions_admin
     ON subscriptions(admin_id);
+CREATE TABLE IF NOT EXISTS shares (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id             INTEGER NOT NULL,
+    recipient_id          INTEGER NOT NULL,
+    download_id           INTEGER,
+    recipient_download_id INTEGER,
+    created_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shares_sender_date
+    ON shares(sender_id, created_at DESC);
 """
 
 
@@ -162,7 +174,9 @@ class Database:
         "downloads": {"performer": "TEXT", "uploader": "TEXT",
                       "duration": "INTEGER", "source": "TEXT",
                       "upload_date": "TEXT", "deleted_at": "TEXT",
-                      "size_bytes": "INTEGER"},
+                      "size_bytes": "INTEGER",
+                      "origin": "TEXT NOT NULL DEFAULT 'download'",
+                      "shared_from": "INTEGER"},
     }
 
     def _migrate_columns(self) -> None:
@@ -339,6 +353,63 @@ class Database:
                 "SELECT COUNT(*) FROM users WHERE referred_by=?",
                 (user_id,)).fetchone()[0])
 
+    # -- contacts (built from the referral relationship) -------------------
+    # A user's contacts are the people they invited plus the person who
+    # invited them, so sharing works both ways. Users who blocked the
+    # bot are excluded; phone numbers are never exposed here.
+    def list_contacts(self, user_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT u.user_id, u.username, u.first_name, u.language,
+                       CASE WHEN u.referred_by = ? THEN 'invited'
+                            ELSE 'inviter' END AS relation
+                FROM users u
+                WHERE u.user_id != ?
+                  AND u.blocked_at IS NULL
+                  AND (u.referred_by = ?
+                       OR u.user_id = (SELECT referred_by FROM users
+                                       WHERE user_id = ?))
+                ORDER BY relation DESC, u.first_name, u.username, u.user_id
+                """, (user_id, user_id, user_id, user_id)).fetchall()
+        return [dict(r) for r in rows]
+
+    def is_contact(self, user_id: int, other_id: int) -> bool:
+        if not other_id or other_id == user_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM users
+                WHERE user_id = ? AND blocked_at IS NULL
+                  AND (referred_by = ?
+                       OR user_id = (SELECT referred_by FROM users
+                                     WHERE user_id = ?))
+                """, (other_id, user_id, user_id)).fetchone()
+        return row is not None
+
+    # -- sharing -------------------------------------------------------------
+    def record_share(self, sender_id: int, recipient_id: int,
+                     download_id: int | None = None,
+                     recipient_download_id: int | None = None) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO shares(sender_id, recipient_id, download_id, "
+                "recipient_download_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (sender_id, recipient_id, download_id,
+                 recipient_download_id, _now()))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def count_shares_today(self, sender_id: int,
+                           now: datetime | None = None) -> int:
+        start, end = berlin_day_bounds(now)
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) FROM shares WHERE sender_id=? "
+                "AND created_at>=? AND created_at<?",
+                (sender_id, start, end)).fetchone()[0])
+
     # -- global cache (Telegram identifiers only, no local files) ---------
     def cache_get(self, media_id: str, quality: int | str) -> dict | None:
         with self._lock:
@@ -411,7 +482,8 @@ class Database:
                         duration: int | None = None,
                         source: str | None = None,
                         upload_date: str | None = None,
-                        size_bytes: int | None = None) -> int:
+                        size_bytes: int | None = None, origin: str = "download",
+                        shared_from: int | None = None) -> int:
         self.upsert_user(user_id)
         with self._lock:
             cur = self._conn.execute(
@@ -420,15 +492,15 @@ class Database:
                                       performer, uploader, duration, source,
                                       upload_date, source_url, file_id,
                                       channel_id, channel_msg_id, size_bytes,
-                                      created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      created_at, origin, shared_from)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (user_id, media_id, kind or _kind_of(str(quality)),
                  str(quality), title, performer, uploader, duration, source,
                  upload_date, source_url, file_id, channel_id,
                  channel_msg_id,
                  int(size_bytes) if size_bytes else None,
-                 created_at or _now()),
+                 created_at or _now(), origin or "download", shared_from),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -512,6 +584,7 @@ class Database:
         with self._lock:
             return int(self._conn.execute(
                 "SELECT COUNT(*) FROM downloads WHERE user_id=? "
+                "AND COALESCE(origin,'download') != 'share' "
                 "AND created_at>=? AND created_at<?",
                 (user_id, start_iso, end_iso),
             ).fetchone()[0])
@@ -535,6 +608,7 @@ class Database:
             row = self._conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(COALESCE(size_bytes,0)),0) "
                 "FROM downloads WHERE user_id=? "
+                "AND COALESCE(origin,'download') != 'share' "
                 "AND created_at>=? AND created_at<?",
                 (user_id, start, end)).fetchone()
         return {"files": int(row[0]), "bytes": int(row[1])}
@@ -567,7 +641,9 @@ class Database:
             rows = self._conn.execute(
                 "SELECT created_at, source, kind, "
                 "COALESCE(size_bytes,0) AS size_bytes FROM downloads "
-                "WHERE user_id=?", (user_id,)).fetchall()
+                "WHERE user_id=? "
+                "AND COALESCE(origin,'download') != 'share'",
+                (user_id,)).fetchall()
         for row in rows:
             size = int(row["size_bytes"] or 0)
             bucket = self._source_bucket(row["source"])

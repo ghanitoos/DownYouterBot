@@ -27,7 +27,8 @@ from pathlib import Path
 from aiogram import BaseMiddleware, Bot, Dispatcher, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatMemberStatus
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError,
+                                TelegramRetryAfter)
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
@@ -131,9 +132,10 @@ def _main_keyboard(lang: str, user_id: int | None = None) -> InlineKeyboardMarku
             InlineKeyboardButton(text=t(lang, "profile_btn"), callback_data="myprofile"),
         ],
         [
+            InlineKeyboardButton(text=t(lang, "contacts_btn"), callback_data="mycontacts"),
             InlineKeyboardButton(text=t(lang, "help_btn"), callback_data="help"),
-            InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang"),
         ],
+        [InlineKeyboardButton(text=t(lang, "change_language_btn"), callback_data="changelang")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -280,6 +282,12 @@ def _referral_link(user_id: int) -> str:
     return f"https://t.me/LoadingDownBot?start=ref_{user_id}"
 
 
+def _invite_share_url(user_id: int, lang: str) -> str:
+    link = _referral_link(user_id)
+    return ("https://t.me/share/url?url=" + quote(link, safe="")
+            + "&text=" + quote(t(lang, "invite_text", link=link), safe=""))
+
+
 # -- referral reward ---------------------------------------------------------
 # Every 3 invited friends permanently raise the daily limit by
 # +2 files and +250 MB, up to level 3 (9+ friends: +6 files / +750 MB).
@@ -417,9 +425,7 @@ def _profile_view(user_id: int, lang: str,
             lines += ["", t(lang, "profile_limit_full_hint")]
         elif near:
             lines += ["", t(lang, "profile_limit_near_hint")]
-    share_url = ("https://t.me/share/url?url=" + quote(link, safe="")
-                 + "&text=" + quote(t(lang, "invite_text", link=link),
-                                     safe=""))
+    share_url = _invite_share_url(user_id, lang)
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t(lang, "invite_btn"), url=share_url)],
         [
@@ -521,6 +527,9 @@ def _downloads_view(user_id: int, lang: str, page: int, notice: str = ""):
             InlineKeyboardButton(
                 text=button_text(row, lang),
                 callback_data=f"hist_item|{row['id']}"),
+            InlineKeyboardButton(
+                text="📤",
+                callback_data=f"share|{row['id']}|{page}"),
             InlineKeyboardButton(
                 text="🗑️",
                 callback_data=f"hist_del|{row['id']}|{page}"),
@@ -694,15 +703,15 @@ async def on_download_item(query: CallbackQuery) -> None:
     caption = cached.get("caption")
     sent = False
     if row["file_id"]:
-        sent = await _send_cached(query.bot, query.from_user.id, entry,
-                                  caption, kind=row["kind"])
+        sent, _ = await _send_cached(query.bot, query.from_user.id, entry,
+                                     caption, kind=row["kind"])
     if not sent and row["channel_id"] and row["channel_msg_id"]:
         try:
             await query.bot.copy_message(
                 chat_id=query.from_user.id, from_chat_id=int(row["channel_id"]),
                 message_id=int(row["channel_msg_id"]))
             sent = True
-        except TelegramBadRequest:
+        except (TelegramBadRequest, TelegramForbiddenError):
             sent = False
     if not sent and cached.get("channel_id") and cached.get("channel_msg_id"):
         try:
@@ -711,10 +720,279 @@ async def on_download_item(query: CallbackQuery) -> None:
                 from_chat_id=int(cached["channel_id"]),
                 message_id=int(cached["channel_msg_id"]))
             sent = True
-        except TelegramBadRequest:
+        except (TelegramBadRequest, TelegramForbiddenError):
             sent = False
     if not sent and query.message:
         await query.message.reply(t(lang, "resend_failed"))
+
+
+
+# -- contacts & sharing ---------------------------------------------------
+# Contacts come from the referral relationship (invited + inviter, both
+# ways; see db.list_contacts). A downloaded file can be shared with a
+# contact right inside the bot: it is re-sent from its Telegram ids,
+# recorded in the recipient's history, and counts toward neither user's
+# daily download limit. Anti-spam: only real contacts, capped per day.
+
+SHARE_DAILY_LIMIT = 20
+CONTACT_PAGE_SIZE = 10
+
+
+def _contact_label(row: dict, lang: str) -> str:
+    name = (row.get("first_name") or "").strip()
+    username = (row.get("username") or "").strip()
+    if name and username:
+        return f"{name} (@{username})"
+    if name:
+        return name
+    if username:
+        return f"@{username}"
+    return local_number(lang, row.get("user_id") or "")
+
+
+def _contacts_view(user_id: int, lang: str, page: int = 0):
+    contacts = db.list_contacts(user_id)
+    link = _referral_link(user_id)
+    invite = InlineKeyboardButton(text=t(lang, "invite_btn"),
+                                  url=_invite_share_url(user_id, lang))
+    if not contacts:
+        return (t(lang, "contacts_empty", link=link),
+                InlineKeyboardMarkup(inline_keyboard=[[invite]]))
+    page = clamp_page(len(contacts), page, CONTACT_PAGE_SIZE)
+    chunk = contacts[page * CONTACT_PAGE_SIZE:(page + 1) * CONTACT_PAGE_SIZE]
+    lines = [t(lang, "contacts_title",
+               count=local_number(lang, len(contacts))), ""]
+    for row in chunk:
+        relation = t(lang, "contact_inviter" if row.get("relation") == "inviter"
+                     else "contact_invited")
+        lines.append(f"👤 {_contact_label(row, lang)} — {relation}")
+    buttons = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "prev_btn"), callback_data=f"contacts|{page - 1}"))
+    if (page + 1) * CONTACT_PAGE_SIZE < len(contacts):
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "next_btn"), callback_data=f"contacts|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([invite])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@router.message(Command("contacts"))
+async def contacts_cmd(message: Message) -> None:
+    user = message.from_user
+    if user is None:
+        return
+    lang = _user_lang(user)
+    db.upsert_user(user.id, username=user.username,
+                   first_name=user.first_name, language=lang)
+    text, keyboard = _contacts_view(user.id, lang)
+    await message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(lambda c: c.data == "mycontacts")
+async def on_my_contacts(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message:
+        lang = _user_lang(query.from_user)
+        text, keyboard = _contacts_view(query.from_user.id, lang)
+        await query.message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("contacts|"))
+async def on_contacts_page(query: CallbackQuery) -> None:
+    try:
+        page = max(0, int((query.data or "").split("|", 1)[1]))
+    except ValueError:
+        page = 0
+    await query.answer()
+    lang = _user_lang(query.from_user)
+    text, keyboard = _contacts_view(query.from_user.id, lang, page)
+    await _edit_or_reply(query, text, keyboard)
+
+
+def _share_picker_view(user_id: int, lang: str, download_id: int,
+                       page: int = 0):
+    """Contact picker for sharing one history item (None if not owned)."""
+    row = db.get_download(download_id, user_id)
+    if not row:
+        return None
+    contacts = db.list_contacts(user_id)
+    if not contacts:
+        link = _referral_link(user_id)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=t(lang, "invite_btn"),
+                                  url=_invite_share_url(user_id, lang))],
+            [InlineKeyboardButton(text=t(lang, "delete_cancel_btn"),
+                                  callback_data="share_cancel")],
+        ])
+        return t(lang, "share_no_contacts", link=link), keyboard
+    page = clamp_page(len(contacts), page, CONTACT_PAGE_SIZE)
+    chunk = contacts[page * CONTACT_PAGE_SIZE:(page + 1) * CONTACT_PAGE_SIZE]
+    buttons = [[InlineKeyboardButton(
+        text=f"👤 {_contact_label(contact, lang)}",
+        callback_data=f"share_to|{download_id}|{contact['user_id']}")]
+        for contact in chunk]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "prev_btn"),
+            callback_data=f"share|{download_id}|{page - 1}"))
+    if (page + 1) * CONTACT_PAGE_SIZE < len(contacts):
+        nav.append(InlineKeyboardButton(
+            text=t(lang, "next_btn"),
+            callback_data=f"share|{download_id}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(
+        text=t(lang, "delete_cancel_btn"), callback_data="share_cancel")])
+    text = t(lang, "share_pick_title", title=display_name(row, lang))
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@router.callback_query(lambda c: bool(c.data) and c.data.startswith("share|"))
+async def on_share_pick(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        download_id = int(parts[1])
+        page = max(0, int(parts[2])) if len(parts) > 2 else 0
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    view = _share_picker_view(query.from_user.id, lang, download_id, page)
+    if view is None:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    await query.answer()
+    if query.message:
+        await query.message.reply(view[0], reply_markup=view[1])
+
+
+@router.callback_query(lambda c: c.data == "share_cancel")
+async def on_share_cancel(query: CallbackQuery) -> None:
+    await query.answer()
+    if query.message:
+        try:
+            await query.message.delete()
+        except TelegramBadRequest:
+            pass
+
+
+def _share_caption(original: str | None, title: str | None,
+                   sender_name: str, recipient_lang: str) -> str:
+    """Original caption kept, share line appended, 1024-char cap honored."""
+    line = t(recipient_lang, "share_received_line", name=sender_name)
+    base = (original or title or "").strip()
+    if not base:
+        return line
+    caption = f"{base}\n\n{line}"
+    if len(caption) <= 1024:
+        return caption
+    keep = max(0, 1024 - len(line) - 3)
+    return f"{base[:keep].rstrip()}…\n\n{line}"
+
+
+async def _share_download(bot: Bot, sender_id: int, download_id: int,
+                          recipient_id: int) -> tuple[str, str]:
+    """Share one of the sender's history items with a contact.
+
+    Returns (status, recipient_label): status is "ok", "not_found",
+    "not_contact", "limit" or "failed". On success the item is recorded
+    in the recipient's history with origin='share', so it counts toward
+    neither user's daily download limit.
+    """
+    sender = db.get_user(sender_id) or {}
+    sender_lang = languages.get(sender_id) or sender.get("language") or "en"
+    recipient = db.get_user(recipient_id) or {}
+    label = _contact_label(recipient, sender_lang) if recipient else ""
+    row = db.get_download(download_id, sender_id)  # own items only
+    if not row:
+        return "not_found", label
+    if not db.is_contact(sender_id, recipient_id):
+        return "not_contact", label
+    if db.count_shares_today(sender_id) >= SHARE_DAILY_LIMIT:
+        return "limit", label
+    recipient_lang = (languages.get(recipient_id)
+                      or recipient.get("language") or "en")
+    if recipient_lang not in LANGUAGES:
+        recipient_lang = "en"
+    sender_name = _contact_label(sender, recipient_lang) if sender else ""
+    cached = db.cache_get(row["media_id"], row["quality"]) or {}
+    caption = _share_caption(cached.get("caption"), row.get("title"),
+                             sender_name, recipient_lang)
+    entry = {"file_id": row.get("file_id") or cached.get("file_id"),
+             "title": row.get("title"),
+             "performer": row.get("performer") or cached.get("performer")}
+    sent = False
+    size = row.get("size_bytes") or cached.get("size_bytes")
+    if entry["file_id"]:
+        sent, sent_size = await _send_cached(
+            bot, recipient_id, entry, caption, kind=row["kind"])
+        size = size or sent_size
+    channel_id = row.get("channel_id") or cached.get("channel_id")
+    channel_msg_id = row.get("channel_msg_id") or cached.get("channel_msg_id")
+    if not sent and channel_id and channel_msg_id:
+        try:
+            await bot.copy_message(
+                chat_id=recipient_id, from_chat_id=int(channel_id),
+                message_id=int(channel_msg_id), caption=caption)
+            sent = True
+        except (TelegramBadRequest, TelegramForbiddenError):
+            sent = False
+    if not sent:
+        return "failed", label
+    recipient_download_id = db.record_download(
+        recipient_id, row["media_id"], row["quality"], kind=row["kind"],
+        title=row.get("title"), performer=row.get("performer"),
+        uploader=row.get("uploader"), duration=row.get("duration"),
+        source=row.get("source"), upload_date=row.get("upload_date"),
+        source_url=row.get("source_url"), file_id=entry["file_id"],
+        channel_id=int(channel_id) if channel_id else None,
+        channel_msg_id=int(channel_msg_id) if channel_msg_id else None,
+        size_bytes=size, origin="share", shared_from=sender_id)
+    db.record_share(sender_id, recipient_id, download_id,
+                    recipient_download_id)
+    return "ok", label
+
+
+@router.callback_query(
+    lambda c: bool(c.data) and c.data.startswith("share_to|"))
+async def on_share_to(query: CallbackQuery) -> None:
+    lang = _user_lang(query.from_user)
+    parts = (query.data or "").split("|")
+    try:
+        download_id, recipient_id = int(parts[1]), int(parts[2])
+    except (IndexError, ValueError):
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
+        return
+    status, label = await _share_download(
+        query.bot, query.from_user.id, download_id, recipient_id)
+    if status == "ok":
+        text = t(lang, "share_done", name=label)
+        await query.answer(text)
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t(lang, "downloads_btn"),
+                                 callback_data="mydownloads"),
+            InlineKeyboardButton(text=t(lang, "contacts_btn"),
+                                 callback_data="mycontacts"),
+        ]])
+        await _edit_or_reply(query, text, keyboard)
+    elif status == "limit":
+        await query.answer(
+            t(lang, "share_limit",
+              limit=local_number(lang, SHARE_DAILY_LIMIT)),
+            show_alert=True)
+    elif status == "not_contact":
+        await query.answer(t(lang, "share_not_contact"), show_alert=True)
+    elif status == "failed":
+        await query.answer(t(lang, "share_failed", name=label),
+                           show_alert=True)
+    else:
+        await query.answer(t(lang, "invalid_request"), show_alert=True)
 
 
 # -- admins + daily limit --------------------------------------------------
@@ -2148,12 +2426,12 @@ async def _send_cached(bot: Bot, user_id: int, entry: dict, caption: str | None,
             sent = await bot.send_video(chat_id=user_id, video=file_id,
                                         caption=caption)
         return True, _file_size_of(sent)
-    except TelegramBadRequest:
+    except (TelegramBadRequest, TelegramForbiddenError):
         try:
             sent = await bot.send_document(chat_id=user_id,
                                            document=file_id, caption=caption)
             return True, _file_size_of(sent)
-        except TelegramBadRequest:
+        except (TelegramBadRequest, TelegramForbiddenError):
             return False, None
 
 
@@ -2241,7 +2519,7 @@ async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
                   ids: dict | None = None, meta: dict | None = None,
                   performer: str | None = None) -> None:
     ids = ids or {}
-    db.record_download(
+    download_id = db.record_download(
         user_id, media_id, quality, kind=kind, title=title,
         performer=performer, **(meta or {}),
         source_url=source_url, file_id=ids.get("file_id"),
@@ -2252,10 +2530,14 @@ async def _finish(bot: Bot, user_id: int, media_id: str, quality: int | str,
         await status.delete()
     except TelegramBadRequest:
         pass
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=t(lang, "again_btn"), callback_data=f"again|{media_id}"),
-        InlineKeyboardButton(text=t(lang, "downloads_btn"), callback_data="mydownloads"),
-    ]])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(lang, "again_btn"),
+                              callback_data=f"again|{media_id}")],
+        [InlineKeyboardButton(text=t(lang, "share_btn"),
+                              callback_data=f"share|{download_id}|0"),
+         InlineKeyboardButton(text=t(lang, "downloads_btn"),
+                               callback_data="mydownloads")],
+    ])
     await bot.send_message(user_id, t(lang, "done_audio" if kind == "audio" else "done"), reply_markup=keyboard)
 
 
@@ -2537,6 +2819,7 @@ async def _register_commands(bot: Bot) -> None:
             BotCommand(command="start", description=t(lang, "cmd_start")),
             BotCommand(command="downloads", description=t(lang, "cmd_downloads")),
             BotCommand(command="profile", description=t(lang, "cmd_profile")),
+            BotCommand(command="contacts", description=t(lang, "cmd_contacts")),
             BotCommand(command="language", description=t(lang, "cmd_language")),
             BotCommand(command="help", description=t(lang, "cmd_help")),
             BotCommand(command="admin", description=t(lang, "cmd_admin")),
@@ -2550,6 +2833,7 @@ async def _register_commands(bot: Bot) -> None:
         BotCommand(command="start", description=t("en", "cmd_start")),
         BotCommand(command="downloads", description=t("en", "cmd_downloads")),
         BotCommand(command="profile", description=t("en", "cmd_profile")),
+        BotCommand(command="contacts", description=t("en", "cmd_contacts")),
         BotCommand(command="language", description=t("en", "cmd_language")),
         BotCommand(command="help", description=t("en", "cmd_help")),
         BotCommand(command="admin", description=t("en", "cmd_admin")),
