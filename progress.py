@@ -64,6 +64,23 @@ def format_eta(seconds: float | int | None, lang: str = "fa") -> str:
              h=local_number(lang, hours), m=local_number(lang, minutes))
 
 
+def render_fetching_info(lang: str, source: str,
+                         elapsed: float | int | None = None) -> str:
+    """The "🔎 fetching info from X…" message, with elapsed time.
+
+    The heartbeat re-edits it every 30 s so a slow source (Instagram
+    above all) never looks frozen: the user sees the bot is alive and
+    how long it has been waiting.
+    """
+    lines = [t(lang, "fetching_info", source=source)]
+    if elapsed is not None:
+        elapsed_text = format_duration(max(1, int(elapsed))) or "0:01"
+        lines.append("🕐 " + t(
+            lang, "elapsed_label",
+            elapsed=local_number(lang, elapsed_text)))
+    return "\n".join(lines)
+
+
 STAGE_KEYS = ("info", "download", "prepare", "upload", "send")
 
 

@@ -54,13 +54,12 @@ from downloader import (
     download_audio,
     download_video,
     extract_metadata,
-    resolve_url,
 )
 from i18n import CHOOSE_LANGUAGE, LANGUAGES, LanguageStore, source_label, t
 from links import detect_source, extract_url, make_media_id
 from notify import admin_user_notice, notify_admins
 from progress import (format_bytes, format_duration, local_number,
-                      progress_bar, render_status)
+                      progress_bar, render_fetching_info, render_status)
 from subscriptions import (
     check_subscriptions,
     resolve_channel,
@@ -3533,6 +3532,33 @@ async def catch_link(message: Message) -> None:
     await _process_link(message, url, _user_lang(user))
 
 
+FETCHING_HEARTBEAT_SECONDS = 30.0
+
+
+async def _fetching_heartbeat(status: Message, lang: str, source: str,
+                              started_at: float,
+                              interval: float = FETCHING_HEARTBEAT_SECONDS
+                              ) -> None:
+    """Re-edit the "fetching info" message with the elapsed time.
+
+    Instagram metadata can legitimately take a while; without this
+    the message looked frozen and users reported it as stuck. Edits
+    only happen when the text changes, well inside Telegram limits.
+    """
+    last_text = ""
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            text = render_fetching_info(
+                lang, source_label(lang, source),
+                elapsed=time.monotonic() - started_at)
+            if text != last_text:
+                last_text = text
+                await _edit_safe(status, text)
+    except asyncio.CancelledError:
+        pass
+
+
 async def _process_link(message: Message, url: str, lang: str) -> None:
     if message.from_user:
         reason = _limit_status(message.from_user.id)
@@ -3542,27 +3568,45 @@ async def _process_link(message: Message, url: str, lang: str) -> None:
                 reply_markup=ReplyKeyboardRemove())
             return
     source = detect_source(url)
+    started_at = time.monotonic()
     # ReplyKeyboardRemove also drops the old share-phone reply keyboard.
     status = await message.reply(
-        t(lang, "fetching_info", source=source_label(lang, source)),
+        render_fetching_info(lang, source_label(lang, source), elapsed=0),
         reply_markup=ReplyKeyboardRemove())
+    heartbeat = asyncio.ensure_future(
+        _fetching_heartbeat(status, lang, source, started_at))
     # Whatever happens below, the user must never be left staring at
-    # the "fetching info" message: every failure path edits it into a
-    # clear localized error. Facebook share links are resolved to the
-    # real reel/video URL first (yt-dlp rejects /share/… URLs).
+    # the "fetching info" message: metadata runs in a killable child
+    # process with a hard cap and one retry (see downloader), the
+    # heartbeat above keeps the elapsed time ticking, and every
+    # failure path edits the message into a clear localized error.
+    # Facebook share links are resolved inside that child process
+    # (yt-dlp rejects /share/… URLs) and come back as _resolved_url.
     try:
-        url = await resolve_url(settings, url)
         info = await extract_metadata(settings, url)
     except (asyncio.TimeoutError, TimeoutError):
-        await _edit_safe(status, t(lang, "error_network"))
+        heartbeat.cancel()
+        await heartbeat
+        # Instagram/Facebook going silent is almost always the login
+        # wall; other sources get the plain network error.
+        await _edit_final(status, _friendly_error(
+            source, "metadata timeout login", lang)
+            if source in ("instagram", "facebook")
+            else t(lang, "error_network"))
         return
     except Exception as exc:  # noqa: BLE001 - friendly error, log details
+        heartbeat.cancel()
+        await heartbeat
         logger.exception("metadata fetch failed for %s link", source)
-        await _edit_safe(status, _friendly_error(source, str(exc), lang))
+        await _edit_final(status, _friendly_error(source, str(exc), lang))
         return
+    heartbeat.cancel()
+    await heartbeat
+    if info is not None:
+        url = info.pop("_resolved_url", None) or url
     media_id = make_media_id(url, source)
     if info is None:
-        await _edit_safe(status, _friendly_error(source, "metadata", lang))
+        await _edit_final(status, _friendly_error(source, "metadata", lang))
         return
     slim_info = {
         key: info.get(key)
@@ -3729,6 +3773,23 @@ async def _edit_safe(message: Message, text: str) -> None:
         pass  # flood limit: skip this update, the next one will land
     except TelegramBadRequest:
         pass  # not modified / message gone
+
+
+async def _edit_final(message: Message, text: str) -> None:
+    """Edit a status message into its final text, flood limit or not.
+
+    Unlike progress updates this one must land: if it is swallowed by
+    a TelegramRetryAfter the user is left staring at "fetching info…"
+    forever, which is exactly the stuck message users reported.
+    """
+    for _ in range(3):
+        try:
+            await message.edit_text(text)
+            return
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(min(max(exc.retry_after, 1), 35))
+        except TelegramBadRequest:
+            return  # not modified / message gone
 
 
 def _file_id_of(message) -> str | None:
@@ -3967,7 +4028,12 @@ async def _background_download(bot: Bot, user_id: int, media_id: str, quality: i
 
         if not caption:
             if not info.get("title"):
-                info = await extract_metadata(settings, url) or {}
+                # Best-effort caption metadata only: the file is already
+                # downloaded, a slow source must not fail the delivery.
+                try:
+                    info = await extract_metadata(settings, url) or {}
+                except Exception:  # noqa: BLE001
+                    info = {}
                 title = clean_title(info.get("title")) or title
                 performer = (info.get("uploader") or info.get("channel")
                              or performer)

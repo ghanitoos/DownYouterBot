@@ -218,22 +218,152 @@ def _extract_metadata_sync(settings: Settings, url: str) -> dict | None:
     return None
 
 
-METADATA_TIMEOUT_SECONDS = 60
+# Metadata runs in a child process, like downloads: Instagram in
+# particular can stall inside yt-dlp for many minutes (a chain of
+# sequential requests, each with its own socket timeout and retries),
+# and a worker *thread* stuck there cannot be killed -- timed-out
+# threads piled up in the executor and the user was left staring at
+# "🔎 fetching info…" with no error. A child process can simply be
+# terminated. The cap is per attempt; one automatic retry follows.
+# YouTube gets longer: its player-client fallback chain (plus the PO
+# token provider) legitimately takes a while on this ~10 Mbps link,
+# and a slow-but-healthy lookup must not be cut.
+METADATA_TIMEOUT_SECONDS = 45.0
+YOUTUBE_METADATA_TIMEOUT_SECONDS = 90.0
 
 
-async def extract_metadata(settings: Settings, url: str) -> dict | None:
-    """Metadata with a hard timeout.
+class MetadataTimeoutError(TimeoutError):
+    """Metadata lookup produced no answer within the cap."""
 
-    Raises TimeoutError after METADATA_TIMEOUT_SECONDS so callers can
-    show a friendly error instead of leaving the user staring at the
-    "fetching info" message forever. (The worker thread may finish in
-    the background; its result is simply discarded.)
+
+_METADATA_ARGS: dict = {}
+
+# Only the fields callers actually use cross back from the child;
+# the full yt-dlp info dict is huge and not always picklable.
+_METADATA_KEYS = (
+    "title", "duration", "uploader", "channel", "artist", "track",
+    "upload_date", "timestamp", "description",
+)
+_FORMAT_KEYS = ("width", "height", "filesize", "filesize_approx")
+
+
+def _slim_metadata(info: dict | None) -> dict | None:
+    if not info:
+        return None
+    slim = {key: info.get(key) for key in _METADATA_KEYS}
+    slim["formats"] = [
+        {key: fmt.get(key) for key in _FORMAT_KEYS}
+        for fmt in (info.get("formats") or [])
+        if isinstance(fmt, dict)
+    ]
+    return slim
+
+
+def _metadata_worker(result_queue) -> None:
+    args = _METADATA_ARGS
+    try:
+        # Facebook share-link resolution happens inside the child too,
+        # so its HTTP request is covered by the same hard cap.
+        resolved = _resolve_facebook_share_sync(args["settings"], args["url"])
+        info = _slim_metadata(
+            _extract_metadata_sync(args["settings"], resolved))
+        if info is not None:
+            info["_resolved_url"] = resolved
+        result_queue.put(("done", info))
+    except BaseException as exc:  # noqa: BLE001 - report to parent
+        try:
+            result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+
+
+async def _run_metadata_attempt(
+    settings: Settings, url: str, timeout: float,
+) -> dict | None:
+    ctx = multiprocessing.get_context("fork")
+    result_queue = ctx.Queue()
+    # Set the globals and fork with no await in between: the child
+    # inherits this exact snapshot (settings never leave memory).
+    _METADATA_ARGS.clear()
+    _METADATA_ARGS.update({"settings": settings, "url": url})
+    process = ctx.Process(target=_metadata_worker, args=(result_queue,),
+                          daemon=True)
+    process.start()
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                tag, payload = result_queue.get_nowait()
+            except queue_module.Empty:
+                tag = payload = None
+            if tag == "done":
+                await asyncio.to_thread(process.join, 5)
+                return payload
+            if tag == "error":
+                await asyncio.to_thread(process.join, 5)
+                raise RuntimeError(payload)
+            if not process.is_alive():
+                # Died without reporting (killed, crash): drain once,
+                # then fail instead of waiting for the full cap.
+                try:
+                    tag, payload = result_queue.get_nowait()
+                except queue_module.Empty:
+                    raise RuntimeError(
+                        "metadata worker exited without a result "
+                        f"(exit code {process.exitcode})")
+                if tag == "done":
+                    return payload
+                raise RuntimeError(str(payload))
+            if time.monotonic() >= deadline:
+                process.terminate()
+                await asyncio.to_thread(process.join, 5)
+                if process.is_alive():
+                    process.kill()
+                    await asyncio.to_thread(process.join, 5)
+                raise MetadataTimeoutError(
+                    f"metadata timeout after {timeout:.0f}s")
+            await asyncio.sleep(0.1)
+    except BaseException:
+        if process.is_alive():
+            process.terminate()
+            await asyncio.to_thread(process.join, 5)
+            if process.is_alive():
+                process.kill()
+        raise
+    finally:
+        try:
+            result_queue.close()
+        except Exception:
+            pass
+
+
+async def extract_metadata(
+    settings: Settings, url: str,
+    timeout: float | None = None, retry_delay: float = 2.0,
+) -> dict | None:
+    """Metadata in a killable child process with a hard cap per attempt.
+
+    Raises MetadataTimeoutError (a TimeoutError) after one automatic
+    retry, so callers can edit the "fetching info" message into a
+    clear error. An immediate failure (e.g. Instagram's login wall)
+    returns None at once, without the retry. On success the dict may
+    carry ``_resolved_url`` (Facebook share links resolved to the
+    real reel/video URL).
     """
-    url = await resolve_url(settings, url)
-    return await asyncio.wait_for(
-        asyncio.to_thread(_extract_metadata_sync, settings, url),
-        timeout=METADATA_TIMEOUT_SECONDS,
-    )
+    if timeout is None:
+        from links import detect_source
+
+        timeout = (YOUTUBE_METADATA_TIMEOUT_SECONDS
+                   if detect_source(url) == "youtube"
+                   else METADATA_TIMEOUT_SECONDS)
+    for attempt in range(2):
+        try:
+            return await _run_metadata_attempt(settings, url, timeout)
+        except MetadataTimeoutError:
+            if attempt == 1:
+                raise
+            await asyncio.sleep(retry_delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _extract_channel_sync(settings: Settings, url: str,
