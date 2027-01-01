@@ -182,6 +182,26 @@ CREATE TABLE IF NOT EXISTS contact_links (
 );
 CREATE INDEX IF NOT EXISTS idx_contact_links_b
     ON contact_links(user_b);
+CREATE TABLE IF NOT EXISTS removed_contacts (
+    user_a     INTEGER NOT NULL,
+    user_b     INTEGER NOT NULL,
+    removed_by INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_a, user_b),
+    CHECK (user_a < user_b)
+);
+CREATE INDEX IF NOT EXISTS idx_removed_contacts_b
+    ON removed_contacts(user_b);
+CREATE TABLE IF NOT EXISTS contact_requests (
+    requester_id INTEGER NOT NULL,
+    target_id    INTEGER NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (requester_id, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_contact_requests_target
+    ON contact_requests(target_id, status);
 """
 
 
@@ -404,6 +424,11 @@ class Database:
                 "UPDATE users SET referred_by=? "
                 "WHERE user_id=? AND referred_by IS NULL",
                 (referrer_id, user_id))
+            if cur.rowcount > 0:
+                a, b = sorted((user_id, referrer_id))
+                self._conn.execute(
+                    "DELETE FROM removed_contacts "
+                    "WHERE user_a=? AND user_b=?", (a, b))
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -489,6 +514,10 @@ class Database:
     # invited them, and anyone linked explicitly in contact_links
     # (an existing user who opened someone's invite link, or a contact
     # added by @username / numeric id). Sharing works both ways.
+    # Removing a contact records the pair in removed_contacts, which
+    # overrides both referral and explicit links in both directions
+    # without touching referred_by (referral counts/rewards stay).
+    # Re-adding (invite link or manual add) clears the removal.
     # Users who blocked the bot are excluded; phone numbers are never
     # exposed here.
     def list_contacts(self, user_id: int) -> list[dict]:
@@ -511,9 +540,12 @@ class Database:
                        OR EXISTS (SELECT 1 FROM contact_links c
                                   WHERE (c.user_a = ? AND c.user_b = u.user_id)
                                      OR (c.user_b = ? AND c.user_a = u.user_id)))
+                  AND NOT EXISTS (SELECT 1 FROM removed_contacts r
+                                  WHERE (r.user_a = ? AND r.user_b = u.user_id)
+                                     OR (r.user_b = ? AND r.user_a = u.user_id))
                 ORDER BY relation DESC, COALESCE(u.display_name, u.first_name), u.username, u.user_id
                 """, (user_id, user_id, user_id, user_id, user_id,
-                      user_id, user_id)).fetchall()
+                      user_id, user_id, user_id, user_id)).fetchall()
         return [dict(r) for r in rows]
 
     def _is_contact_locked(self, user_id: int, other_id: int) -> bool:
@@ -527,7 +559,11 @@ class Database:
                    OR EXISTS (SELECT 1 FROM contact_links c
                               WHERE (c.user_a = ? AND c.user_b = ?)
                                  OR (c.user_a = ? AND c.user_b = ?)))
+              AND NOT EXISTS (SELECT 1 FROM removed_contacts r
+                              WHERE (r.user_a = ? AND r.user_b = ?)
+                                 OR (r.user_a = ? AND r.user_b = ?))
             """, (other_id, user_id, user_id, user_id, other_id,
+                  other_id, user_id, user_id, other_id,
                   other_id, user_id)).fetchone()
         return row is not None
 
@@ -558,12 +594,134 @@ class Database:
             if self._is_contact_locked(user_id, other_id):
                 return "exists"
             a, b = sorted((user_id, other_id))
+            # Re-adding after a removal lifts the removal, even when
+            # the underlying relationship is the referral itself.
+            self._conn.execute(
+                "DELETE FROM removed_contacts "
+                "WHERE user_a=? AND user_b=?", (a, b))
             self._conn.execute(
                 "INSERT OR IGNORE INTO contact_links"
                 "(user_a, user_b, created_at) VALUES (?, ?, ?)",
                 (a, b, _now()))
             self._conn.commit()
             return "added"
+
+    def remove_contact(self, user_id: int, other_id: int) -> str:
+        """Remove a contact in both directions.
+
+        Returns 'removed', 'not_contact', 'self' or 'not_found'.
+        The pair is recorded in removed_contacts so referral-based
+        contacts are cut too, while referred_by (and therefore the
+        referral count and reward) is left untouched. Explicit
+        contact_links for the pair are deleted.
+        """
+        if not other_id or other_id == user_id:
+            return "self"
+        with self._lock:
+            rows = {r[0] for r in self._conn.execute(
+                "SELECT user_id FROM users WHERE user_id IN (?, ?)",
+                (user_id, other_id))}
+            if other_id not in rows or user_id not in rows:
+                return "not_found"
+            if not self._is_contact_locked(user_id, other_id):
+                return "not_contact"
+            a, b = sorted((user_id, other_id))
+            self._conn.execute(
+                "DELETE FROM contact_links "
+                "WHERE user_a=? AND user_b=?", (a, b))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO removed_contacts"
+                "(user_a, user_b, removed_by, created_at) "
+                "VALUES (?, ?, ?, ?)", (a, b, user_id, _now()))
+            self._conn.execute(
+                "UPDATE contact_requests SET status='declined', "
+                "updated_at=? WHERE status='pending' AND "
+                "((requester_id=? AND target_id=?) OR "
+                "(requester_id=? AND target_id=?))",
+                (_now(), user_id, other_id, other_id, user_id))
+            self._conn.commit()
+            return "removed"
+
+    # -- contact requests (manual add needs the other side's OK) -------
+    def create_contact_request(self, requester_id: int,
+                               target_id: int) -> str:
+        """Store a pending contact request.
+
+        Returns 'created', 'pending' (already waiting; do not notify
+        again), 'exists' (already contacts), 'self', 'not_found' or
+        'blocked'. A previously declined request can be sent again.
+        """
+        if not target_id or target_id == requester_id:
+            return "self"
+        with self._lock:
+            rows = {r[0]: r[1] for r in self._conn.execute(
+                "SELECT user_id, blocked_at FROM users "
+                "WHERE user_id IN (?, ?)", (requester_id, target_id))}
+            if target_id not in rows or requester_id not in rows:
+                return "not_found"
+            if rows[target_id] is not None:
+                return "blocked"
+            if self._is_contact_locked(requester_id, target_id):
+                return "exists"
+            row = self._conn.execute(
+                "SELECT status FROM contact_requests "
+                "WHERE requester_id=? AND target_id=?",
+                (requester_id, target_id)).fetchone()
+            if row is not None and row[0] == "pending":
+                return "pending"
+            now = _now()
+            self._conn.execute(
+                "INSERT INTO contact_requests"
+                "(requester_id, target_id, status, created_at, updated_at) "
+                "VALUES (?, ?, 'pending', ?, ?) "
+                "ON CONFLICT(requester_id, target_id) DO UPDATE SET "
+                "status='pending', created_at=excluded.created_at, "
+                "updated_at=excluded.updated_at",
+                (requester_id, target_id, now, now))
+            self._conn.commit()
+            return "created"
+
+    def answer_contact_request(self, requester_id: int, target_id: int,
+                               accept: bool) -> str:
+        """Answer a pending request; only the target may answer.
+
+        Returns 'accepted' (now contacts), 'declined', 'exists'
+        (already contacts) or 'not_pending'.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM contact_requests "
+                "WHERE requester_id=? AND target_id=?",
+                (requester_id, target_id)).fetchone()
+            if row is None or row[0] != "pending":
+                return "not_pending"
+            now = _now()
+            if not accept:
+                self._conn.execute(
+                    "UPDATE contact_requests SET status='declined', "
+                    "updated_at=? WHERE requester_id=? AND target_id=?",
+                    (now, requester_id, target_id))
+                self._conn.commit()
+                return "declined"
+            self._conn.execute(
+                "UPDATE contact_requests SET status='accepted', "
+                "updated_at=? WHERE requester_id=? AND target_id=?",
+                (now, requester_id, target_id))
+            a, b = sorted((requester_id, target_id))
+            self._conn.execute(
+                "DELETE FROM removed_contacts "
+                "WHERE user_a=? AND user_b=?", (a, b))
+            self._conn.execute(
+                "INSERT OR IGNORE INTO contact_links"
+                "(user_a, user_b, created_at) VALUES (?, ?, ?)",
+                (a, b, now))
+            # A reverse pending request is moot once they are contacts.
+            self._conn.execute(
+                "UPDATE contact_requests SET status='accepted', "
+                "updated_at=? WHERE requester_id=? AND target_id=? "
+                "AND status='pending'", (now, target_id, requester_id))
+            self._conn.commit()
+            return "accepted"
 
     def find_user_by_username(self, username: str) -> dict | None:
         """Look up a bot user by @username (case-insensitive)."""
